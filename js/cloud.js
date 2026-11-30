@@ -70,8 +70,48 @@ function toSession(d) {
 
 const assertUid = (uid) => { if (!UUID.test(uid)) throw new CloudError('server'); return uid; };
 
-export const signUp = async (email, secret) => toSession(await call('/auth/v1/signup', { method: 'POST', body: { email, password: secret } }));
-export const signIn = async (email, secret) => toSession(await call('/auth/v1/token?grant_type=password', { method: 'POST', body: { email, password: secret } }));
+// ---- Account Edge Function ----
+// Returns the parsed JSON, or throws CloudError with kind = the function's error code
+// (invalid | locked | taken | email_taken | closed | bad_code | too_many_codes | …).
+async function account(action, body = {}, token) {
+  if (!enabled) throw new CloudError('disabled');
+  if (navigator.onLine === false) throw new CloudError('offline');
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
+  let res;
+  try {
+    res = await fetch(`${SUPABASE_URL}/functions/v1/account`, {
+      method: 'POST', signal: ctrl.signal, cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer',
+      headers: { apikey: SUPABASE_KEY, 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      body: JSON.stringify({ action, ...body }),
+    });
+  } catch {
+    throw new CloudError('offline');
+  } finally {
+    clearTimeout(timer);
+  }
+  let data = null;
+  try { data = await res.json(); } catch { data = null; }
+  if (!res.ok) {
+    const err = new CloudError(typeof data?.error === 'string' ? data.error : res.status === 429 ? 'rate' : 'server', res.status);
+    if (Number.isFinite(data?.wait)) err.wait = data.wait;
+    throw err;
+  }
+  return data;
+}
+
+// Session + data key from register / login / recover_finish.
+function toAccess(d) {
+  const dk = typeof d?.dk === 'string' ? Uint8Array.from(atob(d.dk), (c) => c.charCodeAt(0)) : null;
+  if (!dk || dk.length !== 32) throw new CloudError('server');
+  return { session: toSession(d.session), dk, username: d.username };
+}
+
+export const register = async (username, email, pin) => toAccess(await account('register', { username, email, pin }));
+export const login = async (username, pin) => toAccess(await account('login', { username, pin }));
+export const changePin = (token, pin, newPin) => account('change_pin', { pin, new_pin: newPin }, token);
+export const recoverStart = (username, email) => account('recover_start', { username, email });
+export const recoverFinish = async (username, email, code, newPin) => toAccess(await account('recover_finish', { username, email, code, new_pin: newPin }));
 
 export async function refresh(refreshToken) {
   try {
@@ -83,7 +123,6 @@ export async function refresh(refreshToken) {
 }
 
 export const signOut = (token) => call('/auth/v1/logout', { method: 'POST', token }).catch(() => {});
-export const setPassword = (token, secret) => call('/auth/v1/user', { method: 'PUT', token, body: { password: secret } });
 
 export async function getVault(token, uid) {
   const rows = await call(`/rest/v1/vaults?select=vault,version&user_id=eq.${assertUid(uid)}`, { token });

@@ -345,3 +345,4 @@ th { color: var(--muted); font-weight: 600; font-size: 0.78rem; }
 .account-btn { display: flex; align-items: center; gap: 10px; text-align: left; overflow: hidden; }
 .account-btn span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .acct-line { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+input.pin { letter-spacing: 0.4em; font-variant-numeric: tabular-nums; }

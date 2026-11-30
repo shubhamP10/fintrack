@@ -3,15 +3,17 @@
 Track income, expenses, loan EMIs, SIPs, FDs/RDs, savings goals (trip fund, emergency fund…), monthly budgets and a monthly savings target. Installs on your phone or desktop and works offline.
 
 ## Two ways to use it
-- **Account with sync** (once the owner has set up Supabase, see [supabase/SETUP.md](supabase/SETUP.md)): each person creates an account with an email and password, and their data syncs across their devices. Several people can use one phone or laptop, each with their own account.
+- **Account with sync** (set up once by the owner, see [supabase/SETUP.md](supabase/SETUP.md)): each person signs in with a **user ID and a 6-digit PIN**. A forgotten PIN is reset with a code emailed to the address they registered. Data syncs across their devices, and several people can share one phone, each with their own account.
 - **Device only:** no account; data never leaves the device.
 
 ## Privacy & security
-- **End-to-end encrypted sync.** Data is encrypted on the device before upload. One password gives two separately derived secrets: a login secret for Supabase and the encryption key. The server never sees the password, the key or any readable data. Row Level Security limits each account to its own row.
+- **Encrypted sync.** Data is encrypted on the device with a random per-user key before upload; the server stores only ciphertext, and Row Level Security limits each account to its own row.
+- **PIN protection.** PINs are checked on the server (bcrypt) with lockout: after 5 wrong PINs the account locks for 5 minutes, doubling up to 24 hours. Offline, the PIN unwraps the key stored on the device.
+- **Recovery trade-off.** To make email recovery possible, the server keeps a recovery copy of each data key, encrypted with a secret held only by the account Edge Function. The project owner, who has both, could decrypt data.
 - **No third-party code.** No SDKs, analytics or trackers; Supabase is called with plain `fetch`.
 - **Encrypted at rest.** Data is encrypted with AES-256-GCM. The key comes from your passcode via PBKDF2-SHA256 (600,000 iterations) and is held in memory only while unlocked.
 - **Auto-lock** after inactivity (1–30 min), plus an escalating delay after 5 wrong passcodes.
-- **No password recovery.** The password is the encryption key, so if it's forgotten the data can't be decrypted. Export encrypted backups regularly (Settings → Backup).
+- **Backups.** Settings → Export encrypted backup (protected with your PIN or passcode).
 - **Offline first.** Changes are saved on the device right away and sync when online. Edits on two devices are merged record by record.
 - Strict Content-Security-Policy, no `innerHTML`, CSV export guarded against formula injection.
 
@@ -52,12 +54,12 @@ index.html, styles.css, manifest.webmanifest, sw.js
 js/app.js       views, forms, recurring engine
 js/finance.js   EMI / FD / SIP maths, date helpers
 js/crypto.js    AES-GCM vault, login-secret derivation
-js/cloud.js     Supabase Auth + REST client (fetch only)
+js/cloud.js     Supabase REST + account-function client (fetch only)
 js/merge.js     change tracking and record-level merge
 js/config.js    Supabase project URL + publishable key
 js/store.js     IndexedDB
 js/ui.js        DOM helpers, form builder
 js/charts.js    SVG charts
-supabase/       schema.sql (table + RLS) and SETUP.md
+supabase/       schema.sql, functions/account (Edge Function), SETUP.md
 tools/          dev server (+ --mock Supabase), icon generator
 ```

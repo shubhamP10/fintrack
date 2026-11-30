@@ -1,4 +1,6 @@
-import { deriveKey, seal, unseal, newSalt, fromB64, toB64, ITERATIONS, isVault, authSecret } from './crypto.js';
+import {
+  deriveKey, seal, unseal, newSalt, fromB64, ITERATIONS, isVault, isDKVault, importDK, sealDK, wrapDK, unwrapDK,
+} from './crypto.js';
 import * as store from './store.js';
 import * as F from './finance.js';
 import * as cloud from './cloud.js';
@@ -23,7 +25,8 @@ const state = {
   view: 'home', sub: 'loans', month: F.monthKey(new Date()),
   filter: { type: 'all', q: '' }, showTable: false,
 };
-const MIN_CLOUD_PW = 10;
+const PIN_RE = /^\d{6}$/;
+const USERNAME_RE = /^[a-z][a-z0-9_.]{2,19}$/;
 const acctKey = (uid) => `acct:${uid}`;
 let saveChain = Promise.resolve();
 let idleTimer = null;
@@ -115,10 +118,10 @@ function persist() {
   const { key, salt, iterations, mode, acct } = state;
   if (mode === 'cloud') state.sync.dirty = true;
   queue(async () => {
-    const v = await seal(key, salt, iterations, snapshot);
+    const v = mode === 'cloud' ? await sealDK(key, snapshot) : await seal(key, salt, iterations, snapshot);
     if (mode === 'cloud') {
       const k = acctKey(acct.uid);
-      const rec = (await store.get(k)) || { uid: acct.uid, email: acct.email, version: 0 };
+      const rec = (await store.get(k)) || { uid: acct.uid, username: acct.username, version: 0 };
       rec.vault = v;
       rec.dirty = true;
       await store.put(k, rec);
@@ -139,13 +142,13 @@ function commit(mutator) {
 
 // Session tokens are kept only inside the account record, encrypted with the vault key.
 function saveSession() {
-  const { key, salt, iterations, acct, session } = state;
+  const { key, acct, session } = state;
   if (!acct || !session || !key) return saveChain;
   return queue(async () => {
     const k = acctKey(acct.uid);
     const rec = await store.get(k);
     if (!rec) return;
-    rec.tok = await seal(key, salt, iterations, session);
+    rec.tok = await sealDK(key, session);
     await store.put(k, rec);
   });
 }
@@ -155,12 +158,12 @@ const isSession = (s) => !!s && typeof s.access === 'string' && typeof s.refresh
 async function getAccounts() {
   const list = await store.get('accounts');
   return Array.isArray(list)
-    ? list.filter((a) => a && isId(a.uid) && typeof a.email === 'string' && EMAIL_RE.test(a.email)).slice(0, 10)
+    ? list.filter((a) => a && isId(a.uid) && typeof a.username === 'string' && USERNAME_RE.test(a.username)).slice(0, 10)
     : [];
 }
 async function addAccount(acct) {
   const list = (await getAccounts()).filter((a) => a.uid !== acct.uid);
-  list.unshift({ uid: acct.uid, email: acct.email });
+  list.unshift({ uid: acct.uid, username: acct.username });
   await store.put('accounts', list.slice(0, 10));
 }
 async function removeAccount(uidToRemove) {
@@ -229,10 +232,7 @@ async function doSync() {
       const row = await cloud.getVault(token, acct.uid);
       if (!alive()) return;
       let res;
-      if (rec.pendingRekey) {
-        // Password was just changed on this device: replace the server copy with the re-encrypted vault.
-        res = row ? await cloud.updateVault(token, acct.uid, rec.vault, row.version, true) : await cloud.insertVault(token, acct.uid, rec.vault);
-      } else if (!row) {
+      if (!row) {
         res = await cloud.insertVault(token, acct.uid, rec.vault).catch((e) => { if (e.kind === 'conflict') return null; throw e; });
       } else if (row.version !== rec.version) {
         await reconcile(row);
@@ -262,7 +262,7 @@ function finishPush(sentCt, version) {
     const rec = await store.get(k);
     if (!rec) return;
     rec.version = version;
-    if (rec.vault?.ct === sentCt) { rec.dirty = false; delete rec.pendingRekey; }
+    if (rec.vault?.ct === sentCt) rec.dirty = false;
     await store.put(k, rec);
     if (state.acct === acct) state.sync.dirty = !!rec.dirty;
   });
@@ -270,11 +270,7 @@ function finishPush(sentCt, version) {
 
 // Brings in a newer server copy, merging it with unsynced local edits.
 async function reconcile(row) {
-  if (!isVault(row.vault)) throw new CloudError('server');
-  if (row.vault.salt !== toB64(state.salt)) {
-    lock('Your password was changed on another device. Unlock with the new password.');
-    throw new CloudError('locked');
-  }
+  if (!isDKVault(row.vault)) throw new CloudError('server');
   const key = state.key;
   const remote = normalize(await unseal(key, row.vault));
   if (state.key !== key) throw new CloudError('locked');
@@ -286,12 +282,12 @@ async function reconcile(row) {
   state.index = buildIndex(merged);
   state.sync.dirty = dirty;
   setCurrency(merged.settings.currency);
-  const { salt, iterations, acct } = state;
+  const { acct } = state;
   const snapshot = structuredClone(merged);
   const done = queue(async () => {
     const k = acctKey(acct.uid);
     const rec = await store.get(k);
-    rec.vault = dirty ? await seal(key, salt, iterations, snapshot) : row.vault;
+    rec.vault = dirty ? await sealDK(key, snapshot) : row.vault;
     rec.version = row.version;
     rec.dirty = dirty;
     await store.put(k, rec);
@@ -301,58 +297,65 @@ async function reconcile(row) {
   await done;
 }
 
+const waitText = (s) => (!Number.isFinite(s) ? 'a while' : s >= 3600 ? `${Math.ceil(s / 3600)} h` : s >= 60 ? `${Math.ceil(s / 60)} min` : `${s}s`);
+
 function cloudMessage(e) {
   switch (e?.kind) {
     case 'offline': return 'No connection. You need internet for this.';
-    case 'auth': return 'Wrong email or password.';
-    case 'exists': return 'An account with this email already exists. Sign in instead.';
+    case 'invalid': return 'Wrong user ID or PIN.';
+    case 'locked': return `Too many wrong PINs. Try again in ${waitText(e.wait)}, or use "Forgot PIN?".`;
+    case 'taken': return 'That user ID is already taken. Try another one.';
+    case 'email_taken': return 'That email is already used by another account.';
+    case 'closed': return 'New sign-ups are closed for this app. Ask the person who shared it.';
+    case 'bad_code': return 'That code is wrong or has expired.';
+    case 'too_many_codes': return 'Too many wrong codes. Request a new code.';
+    case 'bad_username': return 'User ID: 3–20 characters, starting with a letter; letters, numbers, _ and . only.';
+    case 'bad_pin': return 'The PIN must be exactly 6 digits.';
+    case 'bad_email': return 'Enter a valid email address.';
     case 'rate': return 'Too many attempts. Please wait a few minutes and try again.';
-    case 'disabled': return 'New sign-ups are switched off for this app.';
-    case 'confirm': return 'The server wants email confirmation. The app owner needs to turn off "Confirm email" in Supabase.';
-    case 'decrypt': return 'Signed in, but the data could not be decrypted with this password.';
-    case 'session': return 'Your session has expired. Sign in again.';
+    case 'session': return 'Your session has expired. Unlock again.';
+    case 'decrypt': return 'Your data could not be decrypted.';
+    case 'server_config': return 'The account service is not set up yet.';
     default: console.error('Cloud error', e?.kind || e?.name); return 'Something went wrong. Please try again.';
   }
 }
 
-async function createAccount(email, password, localData) {
-  const session = await cloud.signUp(email, await authSecret(email, password));
-  const salt = newSalt();
-  const key = await deriveKey(password, salt, ITERATIONS);
-  return {
-    acct: { uid: session.uid, email }, key, salt, iterations: ITERATIONS, session, version: 0, dirty: true,
-    data: localData ? normalize(structuredClone(localData)) : defaultData(),
-  };
-}
-
-async function signInAccount(email, password, localData) {
-  const session = await cloud.signIn(email, await authSecret(email, password));
-  const acct = { uid: session.uid, email };
-  const row = await cloud.getVault(session.access, session.uid);
-  if (!row) {
-    const salt = newSalt();
-    return {
-      acct, key: await deriveKey(password, salt, ITERATIONS), salt, iterations: ITERATIONS, session, version: 0, dirty: true,
-      data: localData ? normalize(structuredClone(localData)) : defaultData(),
-    };
+// Loads the account's data after register / login / recovery. Prefers the copy on this
+// device (it may hold unsynced edits; same data key), otherwise fetches the server copy.
+// localData (device-only data being moved into the account) is merged in.
+async function resume(access, localData = null) {
+  const key = await importDK(access.dk);
+  const uid = access.session.uid;
+  const acct = { uid, username: access.username };
+  const base = { acct, key, raw: access.dk, session: access.session };
+  const local = localData ? normalize(structuredClone(localData)) : null;
+  const rec = await store.get(acctKey(uid));
+  if (rec && isDKVault(rec.vault)) {
+    try {
+      const mine = normalize(await unseal(key, rec.vault));
+      const data = local ? mergeData(local, mine) : mine;
+      return { ...base, data, version: rec.version || 0, dirty: !!rec.dirty || (!!local && !sameData(data, mine)) };
+    } catch { /* unreadable local copy: use the server copy */ }
   }
-  if (!isVault(row.vault)) throw new CloudError('server');
-  const salt = fromB64(row.vault.salt);
-  const key = await deriveKey(password, salt, row.vault.iterations);
+  const row = await cloud.getVault(access.session.access, uid);
+  if (!row) return { ...base, data: local || defaultData(), version: 0, dirty: true };
+  if (!isDKVault(row.vault)) throw new CloudError('decrypt');
   let remote;
   try { remote = normalize(await unseal(key, row.vault)); } catch { throw new CloudError('decrypt'); }
-  const data = localData ? mergeData(normalize(structuredClone(localData)), remote) : remote;
-  const dirty = !!localData && !sameData(data, remote);
-  return { acct, key, salt, iterations: row.vault.iterations, session, version: row.version, dirty, data, serverVault: dirty ? null : row.vault };
+  const data = local ? mergeData(local, remote) : remote;
+  const dirty = !!local && !sameData(data, remote);
+  return { ...base, data, version: row.version, dirty, serverVault: dirty ? null : row.vault };
 }
 
-async function enterCloud(r) {
-  const vault = r.serverVault || await seal(r.key, r.salt, r.iterations, r.data);
-  const tok = await seal(r.key, r.salt, r.iterations, r.session);
-  await store.put(acctKey(r.acct.uid), { uid: r.acct.uid, email: r.acct.email, vault, version: r.version, dirty: r.dirty, tok });
+// Saves the account on this device (data key wrapped with the PIN) and opens it.
+async function enterCloud(r, pin) {
+  const vault = r.serverVault || await sealDK(r.key, r.data);
+  const tok = await sealDK(r.key, r.session);
+  const wrap = await wrapDK(pin, r.raw);
+  await store.put(acctKey(r.acct.uid), { uid: r.acct.uid, username: r.acct.username, vault, version: r.version, dirty: r.dirty, tok, wrap });
   await addAccount(r.acct);
   await store.del('lock');
-  Object.assign(state, { key: r.key, salt: r.salt, iterations: r.iterations, data: r.data, mode: 'cloud', acct: r.acct, session: r.session });
+  Object.assign(state, { key: r.key, dkRaw: r.raw, salt: null, iterations: ITERATIONS, data: r.data, mode: 'cloud', acct: r.acct, session: r.session });
   state.sync = { status: 'idle', dirty: r.dirty, last: 0 };
   navigator.storage?.persist?.().catch(() => {});
   startSession();
@@ -390,54 +393,149 @@ function lockShell(...kids) {
 function renderWelcome(accounts, hasLocal) {
   const existing = [
     ...accounts.map((a) => h('button', { type: 'button', class: 'btn wide account-btn', onclick: () => renderUnlockCloud(a) },
-      h('span', { 'aria-hidden': 'true' }, '☁'), h('span', null, a.email))),
+      h('span', { 'aria-hidden': 'true' }, '👤'), h('span', null, a.username))),
     hasLocal ? h('button', { type: 'button', class: 'btn wide account-btn', onclick: () => renderUnlock() },
       h('span', { 'aria-hidden': 'true' }, '📱'), h('span', null, 'This device only (no account)')) : null,
   ].filter(Boolean);
   lockShell(
     existing.length
       ? [h('h2', null, 'Who is using FinTrack?'), h('div', { class: 'stack' }, existing), h('p', { class: 'muted small' }, 'Or:')]
-      : h('p', { class: 'muted' }, 'Track income, expenses, EMIs, SIPs, FDs and goals. Your data is encrypted on your device before it is synced, so only you can read it.'),
+      : h('p', { class: 'muted' }, 'Track income, expenses, EMIs, SIPs, FDs and goals. Sign in with a user ID and a 6-digit PIN on any device.'),
     h('div', { class: 'stack' },
       h('button', { type: 'button', class: existing.length ? 'btn wide' : 'btn primary wide', onclick: () => renderAuth('signup') }, 'Create an account'),
       h('button', { type: 'button', class: 'btn wide', onclick: () => renderAuth('signin') }, 'Sign in'),
       hasLocal ? null : h('button', { type: 'button', class: 'link-btn', onclick: () => renderSetup() }, 'Use without an account (this device only)')));
 }
 
-function renderAuth(kind) {
+const pinInput = (id, autocomplete = 'off') => h('input', {
+  type: 'password', id, inputmode: 'numeric', pattern: '[0-9]{6}', maxlength: 6, autocomplete, required: true, class: 'pin',
+});
+const field = (id, label, input, hint) => h('label', { class: 'field', for: id }, h('span', { class: 'field-label' }, label), input, hint ? h('span', { class: 'hint' }, hint) : null);
+
+// Shared client-side checks (the server checks again).
+function checkUsername(v) {
+  const u = v.trim().toLowerCase();
+  if (!USERNAME_RE.test(u)) throw new CloudError('bad_username');
+  return u;
+}
+function checkPin(v) {
+  if (!PIN_RE.test(v)) throw new CloudError('bad_pin');
+  return v;
+}
+function checkEmail(v) {
+  const e = v.trim().toLowerCase();
+  if (e.length > 254 || !EMAIL_RE.test(e)) throw new CloudError('bad_email');
+  return e;
+}
+
+function renderAuth(kind, prefill = '') {
   const signup = kind === 'signup';
-  const email = h('input', { type: 'email', id: 'em', autocomplete: 'email', maxlength: 254, required: true });
-  const p1 = h('input', { type: 'password', id: 'ap1', autocomplete: signup ? 'new-password' : 'current-password', maxlength: 128, required: true });
-  const p2 = signup ? h('input', { type: 'password', id: 'ap2', autocomplete: 'new-password', maxlength: 128, required: true }) : null;
+  const user = h('input', { type: 'text', id: 'uid', autocomplete: 'username', autocapitalize: 'none', spellcheck: 'false', maxlength: 20, required: true, value: prefill });
+  const mail = signup ? h('input', { type: 'email', id: 'em', autocomplete: 'email', maxlength: 254, required: true }) : null;
+  const mail2 = signup ? h('input', { type: 'email', id: 'em2', autocomplete: 'off', maxlength: 254, required: true }) : null;
+  const p1 = pinInput('pin1', signup ? 'new-password' : 'current-password');
+  const p2 = signup ? pinInput('pin2', 'new-password') : null;
   const err = h('p', { class: 'form-error', role: 'alert' });
   const label = signup ? 'Create account' : 'Sign in';
   const btn = h('button', { type: 'submit', class: 'btn primary wide' }, label);
   const form = h('form', { class: 'form', novalidate: true },
-    signup ? h('p', { class: 'muted' }, `Your password also encrypts your data before it leaves this device. Nobody — not even whoever runs the server — can read your data or reset your password. If you forget it, your data is gone, so keep backups.`) : null,
-    h('label', { class: 'field', for: 'em' }, h('span', { class: 'field-label' }, 'Email'), email),
-    h('label', { class: 'field', for: 'ap1' }, h('span', { class: 'field-label' }, signup ? `Password (at least ${MIN_CLOUD_PW} characters)` : 'Password'), p1),
-    signup ? h('label', { class: 'field', for: 'ap2' }, h('span', { class: 'field-label' }, 'Confirm password'), p2) : null,
+    field('uid', 'User ID', user, signup ? '3–20 characters: letters, numbers, _ or . — this is what you sign in with.' : null),
+    signup ? field('em', 'Email (for recovering a forgotten PIN)', mail, 'Not used for signing in. Make sure it is right — it is the only way back in if you forget your PIN.') : null,
+    signup ? field('em2', 'Confirm email', mail2) : null,
+    field('pin1', signup ? 'Choose a 6-digit PIN' : '6-digit PIN', p1, signup ? 'Avoid easy ones like 123456 or your birth year.' : null),
+    signup ? field('pin2', 'Confirm PIN', p2) : null,
     err, btn,
+    signup ? null : h('button', { type: 'button', class: 'link-btn', onclick: () => renderRecover(user.value.trim().toLowerCase()) }, 'Forgot PIN?'),
     h('button', { type: 'button', class: 'link-btn', onclick: () => renderStart(true) }, '← Back'));
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     err.textContent = '';
-    const em = email.value.trim().toLowerCase();
-    if (em.length > 254 || !EMAIL_RE.test(em)) { err.textContent = 'Enter a valid email address.'; return; }
-    if (signup && (p1.value.length < MIN_CLOUD_PW || p1.value.length > 128)) { err.textContent = `Use ${MIN_CLOUD_PW}–128 characters.`; return; }
-    if (!p1.value) { err.textContent = 'Enter your password.'; return; }
-    if (signup && p1.value !== p2.value) { err.textContent = 'The passwords do not match.'; return; }
+    let u, em, pin;
+    try {
+      u = checkUsername(user.value);
+      if (signup) {
+        em = checkEmail(mail.value);
+        if (em !== mail2.value.trim().toLowerCase()) { err.textContent = 'The two emails do not match.'; return; }
+      }
+      pin = checkPin(p1.value);
+      if (signup && pin !== p2.value) { err.textContent = 'The two PINs do not match.'; return; }
+      if (signup && WEAK_PINS.has(pin)) { err.textContent = 'That PIN is too easy to guess. Choose another.'; return; }
+    } catch (ex) { err.textContent = cloudMessage(ex); return; }
     btn.disabled = true; btn.textContent = 'Please wait…';
     try {
-      const r = signup ? await createAccount(em, p1.value, null) : await signInAccount(em, p1.value, null);
-      await enterCloud(r);
+      const access = signup ? await cloud.register(u, em, pin) : await cloud.login(u, pin);
+      await enterCloud(await resume(access), pin);
     } catch (ex) {
       err.textContent = cloudMessage(ex);
       btn.disabled = false; btn.textContent = label;
     }
   });
   lockShell(h('h2', null, label), form);
-  email.focus();
+  (prefill ? p1 : user).focus();
+}
+
+const WEAK_PINS = new Set(['000000', '111111', '222222', '333333', '444444', '555555', '666666', '777777', '888888', '999999',
+  '123456', '654321', '123123', '112233', '121212', '696969', '012345', '987654', '123321', '000001']);
+
+// Forgot PIN: user ID + registered email -> emailed code -> new PIN.
+function renderRecover(prefill = '') {
+  const user = h('input', { type: 'text', id: 'ruid', autocomplete: 'username', autocapitalize: 'none', spellcheck: 'false', maxlength: 20, required: true, value: prefill });
+  const mail = h('input', { type: 'email', id: 'rem', autocomplete: 'email', maxlength: 254, required: true });
+  const err = h('p', { class: 'form-error', role: 'alert' });
+  const btn = h('button', { type: 'submit', class: 'btn primary wide' }, 'Email me a code');
+  const form = h('form', { class: 'form', novalidate: true },
+    h('p', { class: 'muted' }, 'Enter your user ID and the email you signed up with. We will email you a code to set a new PIN.'),
+    field('ruid', 'User ID', user), field('rem', 'Email', mail), err, btn,
+    h('button', { type: 'button', class: 'link-btn', onclick: () => renderStart(true) }, '← Back'));
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    err.textContent = '';
+    let u, em;
+    try { u = checkUsername(user.value); em = checkEmail(mail.value); } catch (ex) { err.textContent = cloudMessage(ex); return; }
+    btn.disabled = true; btn.textContent = 'Sending…';
+    try {
+      await cloud.recoverStart(u, em);
+      renderRecoverCode(u, em);
+    } catch (ex) {
+      err.textContent = cloudMessage(ex);
+      btn.disabled = false; btn.textContent = 'Email me a code';
+    }
+  });
+  lockShell(h('h2', null, 'Forgot PIN'), form);
+  (prefill ? mail : user).focus();
+}
+
+function renderRecoverCode(u, em) {
+  const code = h('input', { type: 'text', id: 'rcode', inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: 10, required: true, class: 'pin' });
+  const p1 = pinInput('rpin1', 'new-password');
+  const p2 = pinInput('rpin2', 'new-password');
+  const err = h('p', { class: 'form-error', role: 'alert' });
+  const btn = h('button', { type: 'submit', class: 'btn primary wide' }, 'Set new PIN');
+  const form = h('form', { class: 'form', novalidate: true },
+    h('p', { class: 'muted' }, 'If the user ID and email match an account, a code is on its way. Check your inbox (and spam). It expires in about an hour.'),
+    field('rcode', 'Code from the email', code), field('rpin1', 'New 6-digit PIN', p1), field('rpin2', 'Confirm new PIN', p2), err, btn,
+    h('button', { type: 'button', class: 'link-btn', onclick: () => renderRecover(u) }, 'Send a new code'),
+    h('button', { type: 'button', class: 'link-btn', onclick: () => renderStart(true) }, 'Cancel'));
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    err.textContent = '';
+    const c = code.value.trim();
+    if (!/^\d{6,10}$/.test(c)) { err.textContent = 'Enter the code from the email.'; return; }
+    if (!PIN_RE.test(p1.value)) { err.textContent = cloudMessage({ kind: 'bad_pin' }); return; }
+    if (p1.value !== p2.value) { err.textContent = 'The two PINs do not match.'; return; }
+    if (WEAK_PINS.has(p1.value)) { err.textContent = 'That PIN is too easy to guess. Choose another.'; return; }
+    btn.disabled = true; btn.textContent = 'Please wait…';
+    try {
+      const access = await cloud.recoverFinish(u, em, c, p1.value);
+      await enterCloud(await resume(access), p1.value);
+      toast('New PIN set. Use it on all your devices.');
+    } catch (ex) {
+      err.textContent = cloudMessage(ex);
+      btn.disabled = false; btn.textContent = 'Set new PIN';
+    }
+  });
+  lockShell(h('h2', null, 'Enter code'), form);
+  code.focus();
 }
 
 function renderSetup() {
@@ -524,74 +622,66 @@ function renderUnlock(message) {
   pw.focus();
 }
 
-async function unlockCloud(acct, password) {
-  const rec = await store.get(acctKey(acct.uid));
-  if (rec && isVault(rec.vault)) {
-    const salt = fromB64(rec.vault.salt);
-    const key = await deriveKey(password, salt, rec.vault.iterations);
+// Online: the server checks the PIN (with lockout) and returns the data key.
+// Offline: the PIN unwraps the data key stored on this device.
+async function unlockCloud(acct, pin) {
+  if (navigator.onLine !== false) {
     try {
-      const data = normalize(await unseal(key, rec.vault));
-      let session = null;
-      if (rec.tok && isVault(rec.tok)) { try { session = await unseal(key, rec.tok); } catch { session = null; } }
-      return { local: true, acct, key, salt, iterations: rec.vault.iterations, data, session: isSession(session) ? session : null, dirty: !!rec.dirty };
-    } catch { /* maybe the password was changed on another device — try the server */ }
+      return await resume(await cloud.login(acct.username, pin));
+    } catch (e) {
+      if (e.kind !== 'offline' && e.kind !== 'server') throw e; // wrong PIN / locked: tell the user
+    }
   }
-  if (navigator.onLine === false) return null;
-  try {
-    const r = await signInAccount(acct.email, password, null);
-    if (rec?.dirty) toast('Changes made on this device before the password change could not be kept.');
-    return r;
-  } catch (e) {
-    if (e.kind === 'auth') return null;
-    throw e;
-  }
+  const rec = await store.get(acctKey(acct.uid));
+  if (!rec?.wrap || !isVault(rec.wrap) || !isDKVault(rec.vault)) throw new CloudError('offline');
+  let raw;
+  try { raw = await unwrapDK(pin, rec.wrap); } catch { return null; }
+  const key = await importDK(raw);
+  const data = normalize(await unseal(key, rec.vault));
+  let session = null;
+  if (rec.tok && isDKVault(rec.tok)) { try { session = await unseal(key, rec.tok); } catch { session = null; } }
+  return { offline: true, acct, key, raw, data, session: isSession(session) ? session : null, version: rec.version || 0, dirty: !!rec.dirty };
 }
 
 function renderUnlockCloud(acct, message) {
-  const pw = h('input', { type: 'password', autocomplete: 'current-password', maxlength: 128, id: 'pw', required: true });
+  const pin = pinInput('pw', 'current-password');
   const err = h('p', { class: 'form-error', role: 'alert' }, message || '');
   const btn = h('button', { type: 'submit', class: 'btn primary wide' }, 'Unlock');
   const form = h('form', { class: 'form', novalidate: true },
-    h('p', { class: 'acct-line' }, '☁ ', acct.email),
-    h('input', { type: 'email', value: acct.email, autocomplete: 'username', hidden: true, 'aria-hidden': 'true', tabindex: -1 }),
-    h('label', { class: 'field', for: 'pw' }, h('span', { class: 'field-label' }, 'Password'), pw), err, btn,
-    h('button', { type: 'button', class: 'link-btn', onclick: () => renderStart(true) }, 'Use another account'),
-    h('button', { type: 'button', class: 'link-btn', onclick: () => forgotCloud(acct) }, 'Forgot password?'));
+    h('p', { class: 'acct-line' }, '👤 ', acct.username),
+    h('input', { type: 'text', value: acct.username, autocomplete: 'username', hidden: true, 'aria-hidden': 'true', tabindex: -1 }),
+    field('pw', '6-digit PIN', pin), err, btn,
+    h('button', { type: 'button', class: 'link-btn', onclick: () => renderRecover(acct.username) }, 'Forgot PIN?'),
+    h('button', { type: 'button', class: 'link-btn', onclick: () => renderStart(true) }, 'Use another account'));
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     err.textContent = '';
+    if (!PIN_RE.test(pin.value)) { err.textContent = cloudMessage({ kind: 'bad_pin' }); return; }
     const { info, wait } = await checkLockout();
     if (wait > 0) { err.textContent = `Too many attempts. Try again in ${wait}s.`; return; }
     btn.disabled = true; btn.textContent = 'Unlocking…';
     try {
-      const r = await unlockCloud(acct, pw.value);
-      if (!r) {
-        err.textContent = await registerFail(info, 'password');
+      const r = await unlockCloud(acct, pin.value);
+      if (!r) { // wrong PIN while offline
+        err.textContent = await registerFail(info, 'PIN');
         btn.disabled = false; btn.textContent = 'Unlock';
-        pw.select();
+        pin.select();
         return;
       }
-      if (!r.local) { await enterCloud(r); return; }
+      if (!r.offline) { await enterCloud(r, pin.value); return; }
       await store.del('lock');
-      Object.assign(state, { key: r.key, salt: r.salt, iterations: r.iterations, data: r.data, mode: 'cloud', acct, session: r.session });
+      Object.assign(state, { key: r.key, dkRaw: r.raw, salt: null, data: r.data, mode: 'cloud', acct, session: r.session });
       state.sync = { status: 'idle', dirty: r.dirty, last: 0 };
       startSession();
-      if (r.session) sync(); else setStatus('signedout');
+      setStatus('offline');
     } catch (ex) {
-      err.textContent = cloudMessage(ex);
+      err.textContent = ex.kind === 'offline' ? 'No connection, and this account has not been opened on this device before.' : cloudMessage(ex);
       btn.disabled = false; btn.textContent = 'Unlock';
+      pin.select();
     }
   });
   lockShell(form);
-  pw.focus();
-}
-
-async function forgotCloud(acct) {
-  const ok = await confirmBox('Your password is also the key that encrypts your data, so nobody can reset it. If it is really lost, the data cannot be recovered. You can remove this account from this device and create a new one.',
-    { title: 'Forgot your password?', okLabel: 'Remove from this device', danger: true, requireText: 'REMOVE' });
-  if (!ok) return;
-  await removeAccount(acct.uid);
-  renderStart(true);
+  pin.focus();
 }
 
 async function forgotPasscode() {
@@ -605,7 +695,7 @@ async function forgotPasscode() {
 
 function lock(reason) {
   const { mode, acct } = state;
-  Object.assign(state, { key: null, data: null, salt: null, index: null, session: null });
+  Object.assign(state, { key: null, dkRaw: null, data: null, salt: null, index: null, session: null });
   state.sync = { status: 'idle', dirty: false, last: 0 };
   clearTimeout(idleTimer);
   clearTimeout(syncTimer);
@@ -1328,15 +1418,15 @@ function settingsView() {
   let account = null;
   if (isCloud) {
     account = card('Account', h('ul', { class: 'list' },
-      h('li', { class: 'list-row' }, h('div', null, h('div', null, state.acct.email), h('div', { class: 'muted small' }, 'Signed in · data encrypted before sync'))),
+      h('li', { class: 'list-row' }, h('div', null, h('div', null, '👤 ', state.acct.username), h('div', { class: 'muted small' }, 'Signed in · data encrypted before sync'))),
       state.sync.status === 'signedout'
-        ? row('Sign in again', 'Your session expired — sign in to resume syncing', reauthForm)
+        ? row('Sign in again', 'Your session expired — enter your PIN to resume syncing', reauthForm)
         : row('Sync now', syncSub(), async () => { await sync(); render(); }),
-      row('Change password', 'Re-encrypts your data on all devices', changeCloudPasswordForm),
+      row('Change PIN', 'Use the new PIN on all your devices', changePinForm),
       row('Sign out of this device', 'Your data stays in your account', signOutDevice),
       row('Delete account', 'Permanently deletes your synced data', deleteCloudAccount, 'danger-text')));
   } else if (cloud.enabled) {
-    account = card('Cloud sync', h('p', { class: 'muted small' }, 'Off — data is only on this device. Turn on sync to use FinTrack on your other devices. Your data is encrypted before upload.'),
+    account = card('Cloud sync', h('p', { class: 'muted small' }, 'Off — data is only on this device. Create an account (user ID + PIN) to use FinTrack on other devices.'),
       h('button', { type: 'button', class: 'btn primary', onclick: enableSyncForm }, 'Turn on sync'));
   }
   return [
@@ -1351,12 +1441,12 @@ function settingsView() {
       row('Lock now', null, () => lock()),
       cloud.enabled ? row('Switch user', 'Lock and pick another account', () => { lock(); renderStart(true); }) : null)),
     card('Backup', h('ul', { class: 'list' },
-      row('Export encrypted backup', `A .json file only your ${isCloud ? 'password' : 'passcode'} can open`, exportBackup),
+      row('Export encrypted backup', isCloud ? 'A .json file protected with your PIN' : 'A .json file only your passcode can open', exportBackup),
       row('Restore from backup', isCloud ? 'Replaces your data on all your devices' : 'Replaces the data on this device', importBackup),
       row('Export transactions to CSV', 'Unencrypted — open in Excel', exportCsv))),
     isCloud ? null : card('Danger zone', h('ul', { class: 'list' }, row('Erase device-only data', 'Removes this device-only data', eraseAll, 'danger-text'))),
     h('p', { class: 'muted small center' }, isCloud
-      ? 'Your data is encrypted (AES-256-GCM) on this device before it is synced. The server only stores ciphertext and never sees your password.'
+      ? 'Your data is encrypted (AES-256-GCM) on this device before it is synced. Forgot your PIN? Use "Forgot PIN?" on the lock screen and the code sent to your email.'
       : 'FinTrack keeps all data encrypted (AES-256-GCM) in this browser. Nothing is sent to any server. Export a backup regularly — clearing browser data deletes it.'),
   ];
 }
@@ -1365,28 +1455,36 @@ function settingsView() {
 function enableSyncForm() {
   openForm({
     title: 'Turn on sync',
-    intro: `Your current data moves into the account. The account password replaces your passcode and also encrypts your data — nobody can reset it, so keep backups.`,
+    intro: 'Your current data moves into the account. From then on you sign in with your user ID and PIN, on any device.',
     values: { kind: 'signup' },
     fields: [
       { name: 'kind', label: 'I want to', type: 'select', options: [['signup', 'Create a new account'], ['signin', 'Sign in to my existing account (merge)']] },
-      { name: 'email', label: 'Email', type: 'email' },
-      { name: 'password', label: `Password (at least ${MIN_CLOUD_PW} characters for new accounts)`, type: 'password', min: 1, autocomplete: 'new-password' },
-      { name: 'confirm', label: 'Confirm password', type: 'password', min: 1, autocomplete: 'new-password', showIf: (v) => v.kind === 'signup' },
+      { name: 'username', label: 'User ID', type: 'text', max: 20, hint: '3–20 characters: letters, numbers, _ or .' },
+      { name: 'email', label: 'Email (for recovering a forgotten PIN)', type: 'email', showIf: (v) => v.kind === 'signup' },
+      { name: 'email2', label: 'Confirm email', type: 'email', showIf: (v) => v.kind === 'signup' },
+      { name: 'pin', label: '6-digit PIN', type: 'pin' },
+      { name: 'pin2', label: 'Confirm PIN', type: 'pin', showIf: (v) => v.kind === 'signup' },
     ],
     submitLabel: 'Turn on sync',
     validate: (v) => {
-      if (v.kind === 'signup' && v.password.length < MIN_CLOUD_PW) throw new FieldError(`Use at least ${MIN_CLOUD_PW} characters.`);
-      if (v.kind === 'signup' && v.password !== v.confirm) throw new FieldError('The passwords do not match.');
+      if (!USERNAME_RE.test(v.username.toLowerCase())) throw new FieldError(cloudMessage({ kind: 'bad_username' }));
+      if (v.kind === 'signup') {
+        if (v.email !== v.email2) throw new FieldError('The two emails do not match.');
+        if (v.pin !== v.pin2) throw new FieldError('The two PINs do not match.');
+        if (WEAK_PINS.has(v.pin)) throw new FieldError('That PIN is too easy to guess. Choose another.');
+      }
     },
     onSubmit: async (v) => {
+      const u = v.username.toLowerCase();
       let r;
       try {
-        r = v.kind === 'signup' ? await createAccount(v.email, v.password, state.data) : await signInAccount(v.email, v.password, state.data);
+        const access = v.kind === 'signup' ? await cloud.register(u, v.email, v.pin) : await cloud.login(u, v.pin);
+        r = await resume(access, state.data);
       } catch (e) { throw new FieldError(cloudMessage(e)); }
       await saveChain;
-      await enterCloud(r);
+      await enterCloud(r, v.pin);
       await store.del('vault');
-      toast('Sync is on. Use the same email and password on your other devices.');
+      toast('Sync is on. Sign in with the same user ID and PIN on your other devices.');
     },
   });
 }
@@ -1394,48 +1492,53 @@ function enableSyncForm() {
 function reauthForm() {
   openForm({
     title: 'Sign in again',
-    fields: [{ name: 'password', label: 'Password', type: 'password', min: 1 }],
+    fields: [{ name: 'pin', label: '6-digit PIN', type: 'pin' }],
     submitLabel: 'Sign in',
     onSubmit: async (v) => {
-      try {
-        state.session = await cloud.signIn(state.acct.email, await authSecret(state.acct.email, v.password));
-      } catch (e) { throw new FieldError(cloudMessage(e)); }
-      if (state.session.uid !== state.acct.uid) { state.session = null; throw new FieldError('That password belongs to a different account.'); }
+      let access;
+      try { access = await cloud.login(state.acct.username, v.pin); } catch (e) { throw new FieldError(cloudMessage(e)); }
+      if (access.session.uid !== state.acct.uid) throw new FieldError('That PIN belongs to a different account.');
+      state.session = access.session;
       await saveSession();
+      await rewrapLocal(v.pin);
       await sync();
       render();
     },
   });
 }
 
-function changeCloudPasswordForm() {
+// Re-wraps this device's copy of the data key with a (new) PIN.
+function rewrapLocal(pin) {
+  const { acct, dkRaw } = state;
+  if (!acct || !dkRaw) return saveChain;
+  return queue(async () => {
+    const k = acctKey(acct.uid);
+    const rec = await store.get(k);
+    if (!rec) return;
+    rec.wrap = await wrapDK(pin, dkRaw);
+    await store.put(k, rec);
+  });
+}
+
+function changePinForm() {
   openForm({
-    title: 'Change password',
-    intro: 'Your data is re-encrypted with the new password. Other devices will ask for the new password, and older backups still need the old one. You need to be online.',
+    title: 'Change PIN',
+    intro: 'You need to be online. Your other devices will use the new PIN from their next unlock.',
     fields: [
-      { name: 'current', label: 'Current password', type: 'password', min: 1 },
-      { name: 'next', label: `New password (at least ${MIN_CLOUD_PW} characters)`, type: 'password', min: MIN_CLOUD_PW, autocomplete: 'new-password' },
-      { name: 'confirm', label: 'Confirm new password', type: 'password', min: MIN_CLOUD_PW, autocomplete: 'new-password' },
+      { name: 'current', label: 'Current PIN', type: 'pin' },
+      { name: 'next', label: 'New 6-digit PIN', type: 'pin', autocomplete: 'new-password' },
+      { name: 'confirm', label: 'Confirm new PIN', type: 'pin', autocomplete: 'new-password' },
     ],
-    validate: (v) => { if (v.next !== v.confirm) throw new FieldError('New passwords do not match.'); },
+    validate: (v) => {
+      if (v.next !== v.confirm) throw new FieldError('The new PINs do not match.');
+      if (WEAK_PINS.has(v.next)) throw new FieldError('That PIN is too easy to guess. Choose another.');
+    },
     onSubmit: async (v) => {
-      const { acct } = state;
-      const rec = await store.get(acctKey(acct.uid));
-      try { await unseal(await deriveKey(v.current, fromB64(rec.vault.salt), rec.vault.iterations), rec.vault); } catch { throw new FieldError('Current password is wrong.'); }
-      await sync();
-      if (state.sync.status !== 'synced') throw new FieldError('Could not reach the server. Try again when you are online.');
       try {
-        await cloud.setPassword(await accessToken(), await authSecret(acct.email, v.next));
+        await cloud.changePin(await accessToken(), v.current, v.next);
       } catch (e) { throw new FieldError(cloudMessage(e)); }
-      const salt = newSalt();
-      const key = await deriveKey(v.next, salt, ITERATIONS);
-      Object.assign(state, { key, salt, iterations: ITERATIONS });
-      await queue(async () => { const r = await store.get(acctKey(acct.uid)); r.pendingRekey = true; await store.put(acctKey(acct.uid), r); });
-      await persist();
-      await saveSession();
-      await sync();
-      render();
-      toast(state.sync.status === 'synced' ? 'Password changed.' : 'Password changed. Your data will finish syncing when you are online.');
+      await rewrapLocal(v.next);
+      toast('PIN changed.');
     },
   });
 }
@@ -1544,10 +1647,24 @@ function changePasscodeForm() {
   });
 }
 
-async function exportBackup() {
-  const vault = await seal(state.key, state.salt, state.iterations, state.data);
+function downloadBackup(vault) {
   download(`fintrack-backup-${F.todayISO()}.json`, JSON.stringify(vault), 'application/json');
   toast('Encrypted backup downloaded.');
+}
+
+async function exportBackup() {
+  if (state.mode !== 'cloud') { downloadBackup(await seal(state.key, state.salt, state.iterations, state.data)); return; }
+  // Account mode: protect the file with the PIN (you'll need that PIN to restore it).
+  openForm({
+    title: 'Export encrypted backup',
+    intro: 'The file is encrypted with your current PIN. Keep it somewhere safe; you will need this PIN to restore it.',
+    fields: [{ name: 'pin', label: 'Your 6-digit PIN', type: 'pin' }],
+    submitLabel: 'Download',
+    onSubmit: async (v) => {
+      const salt = newSalt();
+      downloadBackup(await seal(await deriveKey(v.pin, salt, ITERATIONS), salt, ITERATIONS, state.data));
+    },
+  });
 }
 
 async function importBackup() {
@@ -1559,8 +1676,8 @@ async function importBackup() {
   if (!isVault(vault)) { toast('That is not a FinTrack backup file.'); return; }
   openForm({
     title: 'Restore backup',
-    intro: 'Enter the passcode that was in use when this backup was made. Your current data will be replaced, and your current passcode stays the same.',
-    fields: [{ name: 'pass', label: 'Backup passcode', type: 'password', min: 1 }],
+    intro: 'Enter the passcode or PIN that was used when this backup was made. Your current data will be replaced; your current PIN or passcode stays the same.',
+    fields: [{ name: 'pass', label: 'Backup passcode or PIN', type: 'password', min: 1 }],
     submitLabel: 'Restore',
     onSubmit: async (v) => {
       let data;

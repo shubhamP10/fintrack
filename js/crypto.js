@@ -43,14 +43,32 @@ export async function deriveKey(passcode, salt, iterations = ITERATIONS) {
   );
 }
 
-// Login secret sent to Supabase instead of the real password. Deterministic per email so
-// any device can sign in, but derived with a different salt from the encryption key, so
-// the server can never turn it into the key that decrypts the vault.
-export async function authSecret(email, password) {
-  const salt = new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(`fintrack-auth-v1:${email}`)));
-  const base = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
-  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: ITERATIONS, hash: 'SHA-256' }, base, 256);
-  return toB64(new Uint8Array(bits));
+// ---- Account data key (cloud mode) ----
+// Each account has a random 256-bit data key (DK). The vault is encrypted with it.
+// On the device the DK is stored wrapped with a key derived from the user's PIN.
+export async function importDK(raw) {
+  if (!(raw instanceof Uint8Array) || raw.length !== 32) throw new Error('Bad data key');
+  return crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+
+// Vault envelope v2: encrypted directly with the data key (no KDF fields).
+export async function sealDK(key, data) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(JSON.stringify(data))));
+  return { app: 'fintrack', v: 2, alg: 'A256GCM', iv: toB64(iv), ct: toB64(ct) };
+}
+
+export async function wrapDK(pin, raw) {
+  const salt = newSalt();
+  const key = await deriveKey(pin, salt, ITERATIONS);
+  return seal(key, salt, ITERATIONS, { dk: toB64(raw) });
+}
+
+// Throws if the PIN is wrong.
+export async function unwrapDK(pin, wrapped) {
+  const key = await deriveKey(pin, fromB64(wrapped.salt), wrapped.iterations);
+  const { dk } = await unseal(key, wrapped);
+  return fromB64(dk);
 }
 
 export async function seal(key, salt, iterations, data) {
@@ -69,7 +87,13 @@ export async function unseal(key, vault) {
 
 const B64 = /^[A-Za-z0-9+/]+={0,2}$/;
 
-// Shape check for vaults read from storage or from an imported backup file.
+export function isDKVault(v) {
+  return !!v && typeof v === 'object' && v.app === 'fintrack' && v.v === 2 && v.alg === 'A256GCM' &&
+    typeof v.iv === 'string' && B64.test(v.iv) && v.iv.length <= 32 &&
+    typeof v.ct === 'string' && B64.test(v.ct);
+}
+
+// Shape check for passcode-encrypted vaults (device-only mode, backups, wrapped keys).
 export function isVault(v) {
   return !!v && typeof v === 'object' &&
     v.app === 'fintrack' && v.v === 1 && v.kdf === 'PBKDF2-SHA256' &&

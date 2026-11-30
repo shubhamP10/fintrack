@@ -99,7 +99,7 @@ export function toast(msg) {
 // ---- Forms ----
 export class FieldError extends Error {}
 
-const INPUT_TYPES = { money: 'text', number: 'text', int: 'number', percent: 'text', date: 'date', month: 'month', text: 'text', password: 'password', email: 'email' };
+const INPUT_TYPES = { money: 'text', number: 'text', int: 'number', percent: 'text', date: 'date', month: 'month', text: 'text', password: 'password', email: 'email', pin: 'password' };
 export const EMAIL_RE = /^[^\s@<>()[\]\\,;:"]{1,64}@[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}$/i;
 const STRIP_CTRL = /[\u0000-\u001f\u007f]/g;
 
@@ -134,6 +134,9 @@ export function parseField(f, raw) {
     case 'password':
       if (v.length < (f.min ?? 6) || v.length > (f.max ?? 128)) throw new FieldError(`${f.label} must be ${f.min ?? 6}–${f.max ?? 128} characters.`);
       return v;
+    case 'pin':
+      if (!/^\d{6}$/.test(raw)) throw new FieldError(`${f.label} must be exactly 6 digits.`);
+      return raw;
     case 'email': {
       const e = v.toLowerCase();
       if (e.length > 254 || !EMAIL_RE.test(e)) throw new FieldError('Enter a valid email address.');
@@ -173,11 +176,11 @@ export function openForm({ title, intro, fields, values = {}, submitLabel = 'Sav
         id,
         name: f.name,
         type: INPUT_TYPES[f.type] || 'text',
-        inputmode: f.type === 'money' || f.type === 'number' || f.type === 'percent' ? 'decimal' : f.type === 'int' ? 'numeric' : null,
+        inputmode: f.type === 'money' || f.type === 'number' || f.type === 'percent' ? 'decimal' : f.type === 'int' || f.type === 'pin' ? 'numeric' : null,
         min: f.type === 'int' ? f.min : null,
         max: f.type === 'int' ? f.max : null,
-        maxlength: f.type === 'text' ? (f.max ?? 80) : f.type === 'password' ? (f.max ?? 128) : null,
-        autocomplete: f.type === 'password' ? (f.autocomplete || 'current-password') : f.type === 'email' ? 'email' : 'off',
+        maxlength: f.type === 'text' ? (f.max ?? 80) : f.type === 'password' ? (f.max ?? 128) : f.type === 'pin' ? 6 : null,
+        autocomplete: f.type === 'password' || f.type === 'pin' ? (f.autocomplete || 'current-password') : f.type === 'email' ? 'email' : 'off',
         placeholder: f.placeholder || null,
         required: f.required !== false,
       });
