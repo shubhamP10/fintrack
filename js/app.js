@@ -1,21 +1,30 @@
-import { deriveKey, seal, unseal, newSalt, fromB64, ITERATIONS, isVault } from './crypto.js';
+import { deriveKey, seal, unseal, newSalt, fromB64, toB64, ITERATIONS, isVault, authSecret } from './crypto.js';
 import * as store from './store.js';
 import * as F from './finance.js';
+import * as cloud from './cloud.js';
+import { CloudError } from './cloud.js';
+import { buildIndex, stamp, mergeData, sameData } from './merge.js';
 import {
   h, clear, money, money2, compact, monthLabel, dateLabel, setCurrency, toast,
-  openForm, confirmBox, download, pickFile, FieldError,
+  openForm, confirmBox, download, pickFile, FieldError, EMAIL_RE,
 } from './ui.js';
 import { cashFlowChart, categoryBars } from './charts.js';
 
 // ---------------------------------------------------------------------------
-// State. The decrypted data and the key live only in memory and are dropped on lock.
+// State. The decrypted data, the key and the session live only in memory and are
+// dropped on lock.
+// mode 'local' = device-only vault; mode 'cloud' = account synced through Supabase.
 // ---------------------------------------------------------------------------
 const root = document.getElementById('app');
 const state = {
-  key: null, salt: null, iterations: ITERATIONS, data: null,
+  key: null, salt: null, iterations: ITERATIONS, data: null, index: null,
+  mode: 'local', acct: null, session: null,
+  sync: { status: 'idle', dirty: false, last: 0 },
   view: 'home', sub: 'loans', month: F.monthKey(new Date()),
   filter: { type: 'all', q: '' }, showTable: false,
 };
+const MIN_CLOUD_PW = 10;
+const acctKey = (uid) => `acct:${uid}`;
 let saveChain = Promise.resolve();
 let idleTimer = null;
 let hiddenAt = null;
@@ -35,6 +44,7 @@ function defaultData() {
     settings: { currency: 'INR', autoLockMin: 5, savingsTarget: 0 },
     categories: structuredClone(DEFAULT_CATS),
     transactions: [], recurring: [], loans: [], investments: [], goals: [], budgets: {},
+    deleted: {}, su: 0,
   };
 }
 
@@ -43,6 +53,7 @@ const str = (v, max = 80) => (typeof v === 'string' ? v.replace(/[\u0000-\u001f\
 const num = (v, min = 0, max = 1e12) => (Number.isFinite(v) && v >= min && v <= max ? v : null);
 const isId = (v) => typeof v === 'string' && /^[0-9a-f-]{36}$/.test(v);
 const isMk = (v) => typeof v === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(v);
+const ts = (v) => num(v, 0, 1e14) ?? 0;
 
 function normalize(d) {
   if (!d || typeof d !== 'object') throw new Error('Invalid data');
@@ -58,24 +69,28 @@ function normalize(d) {
   const arr = (a, max = 5000) => (Array.isArray(a) ? a.slice(0, max) : []);
   out.transactions = arr(d.transactions, MAX_TXNS).filter((t) => t && isId(t.id) && F.validDate(t.date) && TYPES[t.type] && num(t.amount, 0.01))
     .map((t) => ({ id: t.id, date: t.date, type: t.type, amount: t.amount, category: str(t.category, 40) || 'Other', note: str(t.note, 120),
-      ruleId: isId(t.ruleId) ? t.ruleId : undefined, goalId: isId(t.goalId) ? t.goalId : undefined }));
+      ruleId: isId(t.ruleId) ? t.ruleId : undefined, goalId: isId(t.goalId) ? t.goalId : undefined, u: ts(t.u) }));
   out.recurring = arr(d.recurring).filter((r) => r && isId(r.id) && TYPES[r.type] && num(r.amount, 0.01) && Number.isInteger(r.day) && r.day >= 1 && r.day <= 31 && isMk(r.from))
     .map((r) => ({ id: r.id, name: str(r.name) || 'Recurring', type: r.type, amount: r.amount, category: str(r.category, 40) || 'Other', day: r.day,
       from: r.from, until: isMk(r.until) ? r.until : null, last: isMk(r.last) ? r.last : null, active: r.active !== false,
-      link: r.link && ['loan', 'inv', 'goal'].includes(r.link.kind) && isId(r.link.id) ? { kind: r.link.kind, id: r.link.id } : null }));
+      link: r.link && ['loan', 'inv', 'goal'].includes(r.link.kind) && isId(r.link.id) ? { kind: r.link.kind, id: r.link.id } : null, u: ts(r.u) }));
   out.loans = arr(d.loans).filter((l) => l && isId(l.id) && num(l.principal, 1) && num(l.rate, 0, 100) != null && Number.isInteger(l.tenure) && l.tenure >= 1 && l.tenure <= 600 && F.validDate(l.firstEmi))
-    .map((l) => ({ id: l.id, name: str(l.name) || 'Loan', lender: str(l.lender), principal: l.principal, rate: l.rate, tenure: l.tenure, firstEmi: l.firstEmi, ruleId: isId(l.ruleId) ? l.ruleId : null }));
+    .map((l) => ({ id: l.id, name: str(l.name) || 'Loan', lender: str(l.lender), principal: l.principal, rate: l.rate, tenure: l.tenure, firstEmi: l.firstEmi, ruleId: isId(l.ruleId) ? l.ruleId : null, u: ts(l.u) }));
   out.investments = arr(d.investments).filter((i) => i && isId(i.id) && ['SIP', 'RD', 'FD', 'Other'].includes(i.type) && num(i.amount, 0.01) && F.validDate(i.startDate))
     .map((i) => ({ id: i.id, type: i.type, name: str(i.name) || i.type, amount: i.amount, rate: num(i.rate, 0, 100) ?? 0, startDate: i.startDate,
       tenure: Number.isInteger(i.tenure) && i.tenure >= 1 && i.tenure <= 600 ? i.tenure : null, endDate: F.validDate(i.endDate) ? i.endDate : null,
       comp: [0, 1, 4, 12].includes(i.comp) ? i.comp : 4, currentValue: num(i.currentValue) ?? null, valueAsOf: F.validDate(i.valueAsOf) ? i.valueAsOf : null,
-      ruleId: isId(i.ruleId) ? i.ruleId : null }));
+      ruleId: isId(i.ruleId) ? i.ruleId : null, u: ts(i.u) }));
   out.goals = arr(d.goals).filter((g) => g && isId(g.id) && num(g.target, 1))
     .map((g) => ({ id: g.id, name: str(g.name) || 'Goal', target: g.target, targetDate: F.validDate(g.targetDate) ? g.targetDate : null,
-      initial: num(g.initial) ?? 0, ruleId: isId(g.ruleId) ? g.ruleId : null }));
+      initial: num(g.initial) ?? 0, ruleId: isId(g.ruleId) ? g.ruleId : null, u: ts(g.u) }));
   if (d.budgets && typeof d.budgets === 'object') {
     for (const [k, v] of Object.entries(d.budgets)) if (out.categories.expense.includes(k) && num(v, 1)) out.budgets[k] = v;
   }
+  if (d.deleted && typeof d.deleted === 'object') {
+    for (const [k, v] of Object.entries(d.deleted).slice(0, 50000)) if (isId(k) && ts(v)) out.deleted[k] = v;
+  }
+  out.su = ts(d.su);
   return out;
 }
 
@@ -85,12 +100,34 @@ const D = () => state.data;
 // ---------------------------------------------------------------------------
 // Persistence
 // ---------------------------------------------------------------------------
+function queue(fn) {
+  saveChain = saveChain.then(fn).catch((e) => {
+    console.error('Storage error', e?.name);
+    toast('Could not save — export a backup from Settings.');
+  });
+  return saveChain;
+}
+
 function persist() {
+  if (!state.data) return saveChain;
+  stamp(state.data, state.index);
   const snapshot = structuredClone(state.data);
-  const { key, salt, iterations } = state;
-  saveChain = saveChain
-    .then(async () => store.put('vault', await seal(key, salt, iterations, snapshot)))
-    .catch((e) => { console.error('Save failed', e?.name); toast('Could not save — export a backup from Settings.'); });
+  const { key, salt, iterations, mode, acct } = state;
+  if (mode === 'cloud') state.sync.dirty = true;
+  queue(async () => {
+    const v = await seal(key, salt, iterations, snapshot);
+    if (mode === 'cloud') {
+      const k = acctKey(acct.uid);
+      const rec = (await store.get(k)) || { uid: acct.uid, email: acct.email, version: 0 };
+      rec.vault = v;
+      rec.dirty = true;
+      await store.put(k, rec);
+      if (state.acct === acct) state.sync.dirty = true;
+    } else {
+      await store.put('vault', v);
+    }
+  });
+  if (mode === 'cloud') scheduleSync();
   return saveChain;
 }
 
@@ -100,8 +137,230 @@ function commit(mutator) {
   render();
 }
 
+// Session tokens are kept only inside the account record, encrypted with the vault key.
+function saveSession() {
+  const { key, salt, iterations, acct, session } = state;
+  if (!acct || !session || !key) return saveChain;
+  return queue(async () => {
+    const k = acctKey(acct.uid);
+    const rec = await store.get(k);
+    if (!rec) return;
+    rec.tok = await seal(key, salt, iterations, session);
+    await store.put(k, rec);
+  });
+}
+
+const isSession = (s) => !!s && typeof s.access === 'string' && typeof s.refresh === 'string' && Number.isFinite(s.exp) && isId(s.uid);
+
+async function getAccounts() {
+  const list = await store.get('accounts');
+  return Array.isArray(list)
+    ? list.filter((a) => a && isId(a.uid) && typeof a.email === 'string' && EMAIL_RE.test(a.email)).slice(0, 10)
+    : [];
+}
+async function addAccount(acct) {
+  const list = (await getAccounts()).filter((a) => a.uid !== acct.uid);
+  list.unshift({ uid: acct.uid, email: acct.email });
+  await store.put('accounts', list.slice(0, 10));
+}
+async function removeAccount(uidToRemove) {
+  await store.put('accounts', (await getAccounts()).filter((a) => a.uid !== uidToRemove));
+  await store.del(acctKey(uidToRemove));
+}
+
 // ---------------------------------------------------------------------------
-// Lock / unlock
+// Cloud sync
+// ---------------------------------------------------------------------------
+let syncTimer = null;
+let syncRun = null;
+let syncAgain = false;
+let refreshRun = null;
+const STATUS_TEXT = {
+  idle: '', syncing: '⟳ Syncing…', synced: '☁ Synced', offline: '☁ Offline · saved on device',
+  error: '⚠ Sync problem', signedout: '⚠ Sign in again to sync',
+};
+
+function setStatus(status) {
+  state.sync.status = status;
+  if (status === 'synced') state.sync.last = Date.now();
+  const el = document.getElementById('sync-status');
+  if (el) { el.textContent = STATUS_TEXT[status] || ''; el.className = `sync ${status}`; }
+}
+
+function scheduleSync(delay = 1500) {
+  if (state.mode !== 'cloud' || !state.key) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => { sync(); }, delay);
+}
+
+function sync() {
+  if (state.mode !== 'cloud' || !state.key) return Promise.resolve();
+  if (syncRun) { syncAgain = true; return syncRun; }
+  syncRun = doSync().finally(() => {
+    syncRun = null;
+    if (syncAgain) { syncAgain = false; scheduleSync(300); }
+  });
+  return syncRun;
+}
+
+async function accessToken() {
+  const s = state.session;
+  if (!isSession(s)) throw new CloudError('session');
+  if (s.exp - 60_000 > Date.now()) return s.access;
+  if (!refreshRun) {
+    const key = state.key;
+    refreshRun = cloud.refresh(s.refresh)
+      .then((n) => { if (state.key === key) { state.session = n; saveSession(); } return n; })
+      .finally(() => { refreshRun = null; });
+  }
+  return (await refreshRun).access;
+}
+
+async function doSync() {
+  const { acct, key } = state;
+  const alive = () => state.key === key && state.mode === 'cloud';
+  setStatus('syncing');
+  try {
+    for (let attempt = 0; attempt < 4 && alive(); attempt++) {
+      await saveChain;
+      const rec = await store.get(acctKey(acct.uid));
+      if (!rec?.vault || !alive()) return;
+      const token = await accessToken();
+      const row = await cloud.getVault(token, acct.uid);
+      if (!alive()) return;
+      let res;
+      if (rec.pendingRekey) {
+        // Password was just changed on this device: replace the server copy with the re-encrypted vault.
+        res = row ? await cloud.updateVault(token, acct.uid, rec.vault, row.version, true) : await cloud.insertVault(token, acct.uid, rec.vault);
+      } else if (!row) {
+        res = await cloud.insertVault(token, acct.uid, rec.vault).catch((e) => { if (e.kind === 'conflict') return null; throw e; });
+      } else if (row.version !== rec.version) {
+        await reconcile(row);
+        continue; // merged changes (if any) are pushed on the next pass
+      } else if (rec.dirty) {
+        res = await cloud.updateVault(token, acct.uid, rec.vault, rec.version);
+      } else {
+        break;
+      }
+      if (!res) continue; // another device saved first: pull and merge, then retry
+      await finishPush(rec.vault.ct, res.version);
+      if (!state.sync.dirty) break;
+    }
+    if (alive()) setStatus(state.sync.dirty ? 'syncing' : 'synced');
+  } catch (e) {
+    if (!alive() || e.kind === 'locked') return;
+    if (e.kind === 'offline') setStatus('offline');
+    else if (e.kind === 'session') setStatus('signedout');
+    else { console.error('Sync failed', e.kind || e?.name); setStatus('error'); }
+  }
+}
+
+function finishPush(sentCt, version) {
+  const { acct } = state;
+  return queue(async () => {
+    const k = acctKey(acct.uid);
+    const rec = await store.get(k);
+    if (!rec) return;
+    rec.version = version;
+    if (rec.vault?.ct === sentCt) { rec.dirty = false; delete rec.pendingRekey; }
+    await store.put(k, rec);
+    if (state.acct === acct) state.sync.dirty = !!rec.dirty;
+  });
+}
+
+// Brings in a newer server copy, merging it with unsynced local edits.
+async function reconcile(row) {
+  if (!isVault(row.vault)) throw new CloudError('server');
+  if (row.vault.salt !== toB64(state.salt)) {
+    lock('Your password was changed on another device. Unlock with the new password.');
+    throw new CloudError('locked');
+  }
+  const key = state.key;
+  const remote = normalize(await unseal(key, row.vault));
+  if (state.key !== key) throw new CloudError('locked');
+  // Synchronous from here, so no local edit can slip in between merging and applying.
+  const localDirty = state.sync.dirty;
+  const merged = localDirty ? mergeData(state.data, remote) : remote;
+  const dirty = localDirty && !sameData(merged, remote);
+  state.data = merged;
+  state.index = buildIndex(merged);
+  state.sync.dirty = dirty;
+  setCurrency(merged.settings.currency);
+  const { salt, iterations, acct } = state;
+  const snapshot = structuredClone(merged);
+  const done = queue(async () => {
+    const k = acctKey(acct.uid);
+    const rec = await store.get(k);
+    rec.vault = dirty ? await seal(key, salt, iterations, snapshot) : row.vault;
+    rec.version = row.version;
+    rec.dirty = dirty;
+    await store.put(k, rec);
+  });
+  runRecurring();
+  if (!document.querySelector('dialog[open]')) render();
+  await done;
+}
+
+function cloudMessage(e) {
+  switch (e?.kind) {
+    case 'offline': return 'No connection. You need internet for this.';
+    case 'auth': return 'Wrong email or password.';
+    case 'exists': return 'An account with this email already exists. Sign in instead.';
+    case 'rate': return 'Too many attempts. Please wait a few minutes and try again.';
+    case 'disabled': return 'New sign-ups are switched off for this app.';
+    case 'confirm': return 'The server wants email confirmation. The app owner needs to turn off "Confirm email" in Supabase.';
+    case 'decrypt': return 'Signed in, but the data could not be decrypted with this password.';
+    case 'session': return 'Your session has expired. Sign in again.';
+    default: console.error('Cloud error', e?.kind || e?.name); return 'Something went wrong. Please try again.';
+  }
+}
+
+async function createAccount(email, password, localData) {
+  const session = await cloud.signUp(email, await authSecret(email, password));
+  const salt = newSalt();
+  const key = await deriveKey(password, salt, ITERATIONS);
+  return {
+    acct: { uid: session.uid, email }, key, salt, iterations: ITERATIONS, session, version: 0, dirty: true,
+    data: localData ? normalize(structuredClone(localData)) : defaultData(),
+  };
+}
+
+async function signInAccount(email, password, localData) {
+  const session = await cloud.signIn(email, await authSecret(email, password));
+  const acct = { uid: session.uid, email };
+  const row = await cloud.getVault(session.access, session.uid);
+  if (!row) {
+    const salt = newSalt();
+    return {
+      acct, key: await deriveKey(password, salt, ITERATIONS), salt, iterations: ITERATIONS, session, version: 0, dirty: true,
+      data: localData ? normalize(structuredClone(localData)) : defaultData(),
+    };
+  }
+  if (!isVault(row.vault)) throw new CloudError('server');
+  const salt = fromB64(row.vault.salt);
+  const key = await deriveKey(password, salt, row.vault.iterations);
+  let remote;
+  try { remote = normalize(await unseal(key, row.vault)); } catch { throw new CloudError('decrypt'); }
+  const data = localData ? mergeData(normalize(structuredClone(localData)), remote) : remote;
+  const dirty = !!localData && !sameData(data, remote);
+  return { acct, key, salt, iterations: row.vault.iterations, session, version: row.version, dirty, data, serverVault: dirty ? null : row.vault };
+}
+
+async function enterCloud(r) {
+  const vault = r.serverVault || await seal(r.key, r.salt, r.iterations, r.data);
+  const tok = await seal(r.key, r.salt, r.iterations, r.session);
+  await store.put(acctKey(r.acct.uid), { uid: r.acct.uid, email: r.acct.email, vault, version: r.version, dirty: r.dirty, tok });
+  await addAccount(r.acct);
+  await store.del('lock');
+  Object.assign(state, { key: r.key, salt: r.salt, iterations: r.iterations, data: r.data, mode: 'cloud', acct: r.acct, session: r.session });
+  state.sync = { status: 'idle', dirty: r.dirty, last: 0 };
+  navigator.storage?.persist?.().catch(() => {});
+  startSession();
+  sync();
+}
+
+// ---------------------------------------------------------------------------
+// Start, lock and unlock
 // ---------------------------------------------------------------------------
 async function boot() {
   if (!window.isSecureContext || !window.crypto?.subtle || !window.indexedDB) {
@@ -110,9 +369,15 @@ async function boot() {
     return;
   }
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
-  const vault = await store.get('vault');
-  if (vault && isVault(vault)) renderUnlock();
-  else renderSetup();
+  renderStart();
+}
+
+async function renderStart(chooser = false) {
+  const accounts = cloud.enabled ? await getAccounts() : [];
+  const hasLocal = isVault(await store.get('vault'));
+  if (!cloud.enabled) return hasLocal ? renderUnlock() : renderSetup();
+  if (!chooser && accounts.length + (hasLocal ? 1 : 0) === 1) return accounts.length ? renderUnlockCloud(accounts[0]) : renderUnlock();
+  renderWelcome(accounts, hasLocal);
 }
 
 function lockShell(...kids) {
@@ -120,6 +385,59 @@ function lockShell(...kids) {
     h('div', { class: 'lock-logo', 'aria-hidden': 'true' }, '₹'),
     h('h1', null, 'FinTrack'),
     ...kids));
+}
+
+function renderWelcome(accounts, hasLocal) {
+  const existing = [
+    ...accounts.map((a) => h('button', { type: 'button', class: 'btn wide account-btn', onclick: () => renderUnlockCloud(a) },
+      h('span', { 'aria-hidden': 'true' }, '☁'), h('span', null, a.email))),
+    hasLocal ? h('button', { type: 'button', class: 'btn wide account-btn', onclick: () => renderUnlock() },
+      h('span', { 'aria-hidden': 'true' }, '📱'), h('span', null, 'This device only (no account)')) : null,
+  ].filter(Boolean);
+  lockShell(
+    existing.length
+      ? [h('h2', null, 'Who is using FinTrack?'), h('div', { class: 'stack' }, existing), h('p', { class: 'muted small' }, 'Or:')]
+      : h('p', { class: 'muted' }, 'Track income, expenses, EMIs, SIPs, FDs and goals. Your data is encrypted on your device before it is synced, so only you can read it.'),
+    h('div', { class: 'stack' },
+      h('button', { type: 'button', class: existing.length ? 'btn wide' : 'btn primary wide', onclick: () => renderAuth('signup') }, 'Create an account'),
+      h('button', { type: 'button', class: 'btn wide', onclick: () => renderAuth('signin') }, 'Sign in'),
+      hasLocal ? null : h('button', { type: 'button', class: 'link-btn', onclick: () => renderSetup() }, 'Use without an account (this device only)')));
+}
+
+function renderAuth(kind) {
+  const signup = kind === 'signup';
+  const email = h('input', { type: 'email', id: 'em', autocomplete: 'email', maxlength: 254, required: true });
+  const p1 = h('input', { type: 'password', id: 'ap1', autocomplete: signup ? 'new-password' : 'current-password', maxlength: 128, required: true });
+  const p2 = signup ? h('input', { type: 'password', id: 'ap2', autocomplete: 'new-password', maxlength: 128, required: true }) : null;
+  const err = h('p', { class: 'form-error', role: 'alert' });
+  const label = signup ? 'Create account' : 'Sign in';
+  const btn = h('button', { type: 'submit', class: 'btn primary wide' }, label);
+  const form = h('form', { class: 'form', novalidate: true },
+    signup ? h('p', { class: 'muted' }, `Your password also encrypts your data before it leaves this device. Nobody — not even whoever runs the server — can read your data or reset your password. If you forget it, your data is gone, so keep backups.`) : null,
+    h('label', { class: 'field', for: 'em' }, h('span', { class: 'field-label' }, 'Email'), email),
+    h('label', { class: 'field', for: 'ap1' }, h('span', { class: 'field-label' }, signup ? `Password (at least ${MIN_CLOUD_PW} characters)` : 'Password'), p1),
+    signup ? h('label', { class: 'field', for: 'ap2' }, h('span', { class: 'field-label' }, 'Confirm password'), p2) : null,
+    err, btn,
+    h('button', { type: 'button', class: 'link-btn', onclick: () => renderStart(true) }, '← Back'));
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    err.textContent = '';
+    const em = email.value.trim().toLowerCase();
+    if (em.length > 254 || !EMAIL_RE.test(em)) { err.textContent = 'Enter a valid email address.'; return; }
+    if (signup && (p1.value.length < MIN_CLOUD_PW || p1.value.length > 128)) { err.textContent = `Use ${MIN_CLOUD_PW}–128 characters.`; return; }
+    if (!p1.value) { err.textContent = 'Enter your password.'; return; }
+    if (signup && p1.value !== p2.value) { err.textContent = 'The passwords do not match.'; return; }
+    btn.disabled = true; btn.textContent = 'Please wait…';
+    try {
+      const r = signup ? await createAccount(em, p1.value, null) : await signInAccount(em, p1.value, null);
+      await enterCloud(r);
+    } catch (ex) {
+      err.textContent = cloudMessage(ex);
+      btn.disabled = false; btn.textContent = label;
+    }
+  });
+  lockShell(h('h2', null, label), form);
+  email.focus();
 }
 
 function renderSetup() {
@@ -131,7 +449,8 @@ function renderSetup() {
     h('p', { class: 'muted' }, 'Your data is encrypted on this device with a passcode. There is no account and no server, and nobody can reset the passcode for you — so keep it safe and export backups.'),
     h('label', { class: 'field', for: 'p1' }, h('span', { class: 'field-label' }, 'New passcode (at least 6 characters)'), p1),
     h('label', { class: 'field', for: 'p2' }, h('span', { class: 'field-label' }, 'Confirm passcode'), p2),
-    err, btn);
+    err, btn,
+    cloud.enabled ? h('button', { type: 'button', class: 'link-btn', onclick: () => renderStart(true) }, '← Back') : null);
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     err.textContent = '';
@@ -143,6 +462,9 @@ function renderSetup() {
       state.iterations = ITERATIONS;
       state.key = await deriveKey(p1.value, state.salt, ITERATIONS);
       state.data = defaultData();
+      state.mode = 'local';
+      state.acct = null;
+      state.index = buildIndex(state.data);
       await persist();
       navigator.storage?.persist?.().catch(() => {});
       startSession();
@@ -152,22 +474,36 @@ function renderSetup() {
       btn.disabled = false; btn.textContent = 'Create passcode';
     }
   });
-  lockShell(h('h2', null, 'Set up'), form);
+  lockShell(h('h2', null, 'Device-only setup'), form);
   p1.focus();
 }
 
-async function renderUnlock(message) {
+async function checkLockout() {
+  const info = (await store.get('lock')) || { fails: 0, until: 0 };
+  return { info, wait: Math.ceil((info.until - Date.now()) / 1000) };
+}
+
+// Escalating delay after 5 failures slows down guessing on a shared device.
+async function registerFail(info, word) {
+  const fails = (info.fails || 0) + 1;
+  const until = fails >= 5 ? Date.now() + Math.min(3600, 30 * 2 ** (fails - 5)) * 1000 : 0;
+  await store.put('lock', { fails, until });
+  return fails >= 5 ? `Wrong ${word}. Locked for ${Math.round((until - Date.now()) / 1000)}s.` : `Wrong ${word}.`;
+}
+
+function renderUnlock(message) {
   const pw = h('input', { type: 'password', autocomplete: 'current-password', maxlength: 128, id: 'pw', required: true });
   const err = h('p', { class: 'form-error', role: 'alert' }, message || '');
   const btn = h('button', { type: 'submit', class: 'btn primary wide' }, 'Unlock');
   const form = h('form', { class: 'form', novalidate: true },
+    cloud.enabled ? h('p', { class: 'acct-line' }, '📱 This device only') : null,
     h('label', { class: 'field', for: 'pw' }, h('span', { class: 'field-label' }, 'Passcode'), pw), err, btn,
+    cloud.enabled ? h('button', { type: 'button', class: 'link-btn', onclick: () => renderStart(true) }, 'Switch account') : null,
     h('button', { type: 'button', class: 'link-btn', onclick: forgotPasscode }, 'Forgot passcode?'));
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     err.textContent = '';
-    const lockInfo = (await store.get('lock')) || { fails: 0, until: 0 };
-    const wait = Math.ceil((lockInfo.until - Date.now()) / 1000);
+    const { info, wait } = await checkLockout();
     if (wait > 0) { err.textContent = `Too many attempts. Try again in ${wait}s.`; return; }
     btn.disabled = true; btn.textContent = 'Unlocking…';
     try {
@@ -176,14 +512,10 @@ async function renderUnlock(message) {
       const key = await deriveKey(pw.value, salt, vault.iterations);
       const data = normalize(await unseal(key, vault));
       await store.del('lock');
-      Object.assign(state, { key, salt, iterations: vault.iterations, data });
+      Object.assign(state, { key, salt, iterations: vault.iterations, data, mode: 'local', acct: null, session: null });
       startSession();
     } catch {
-      // Escalating delay after 5 failures slows down guessing on a shared device.
-      const fails = (lockInfo.fails || 0) + 1;
-      const until = fails >= 5 ? Date.now() + Math.min(3600, 30 * 2 ** (fails - 5)) * 1000 : 0;
-      await store.put('lock', { fails, until });
-      err.textContent = fails >= 5 ? `Wrong passcode. Locked for ${Math.round((until - Date.now()) / 1000)}s.` : 'Wrong passcode.';
+      err.textContent = await registerFail(info, 'passcode');
       btn.disabled = false; btn.textContent = 'Unlock';
       pw.select();
     }
@@ -192,19 +524,94 @@ async function renderUnlock(message) {
   pw.focus();
 }
 
-async function forgotPasscode() {
-  const ok = await confirmBox('Without the passcode your data cannot be decrypted. You can erase everything and start again, then restore an older backup if you know its passcode.',
-    { title: 'Reset FinTrack?', okLabel: 'Erase all data', danger: true, requireText: 'ERASE' });
+async function unlockCloud(acct, password) {
+  const rec = await store.get(acctKey(acct.uid));
+  if (rec && isVault(rec.vault)) {
+    const salt = fromB64(rec.vault.salt);
+    const key = await deriveKey(password, salt, rec.vault.iterations);
+    try {
+      const data = normalize(await unseal(key, rec.vault));
+      let session = null;
+      if (rec.tok && isVault(rec.tok)) { try { session = await unseal(key, rec.tok); } catch { session = null; } }
+      return { local: true, acct, key, salt, iterations: rec.vault.iterations, data, session: isSession(session) ? session : null, dirty: !!rec.dirty };
+    } catch { /* maybe the password was changed on another device — try the server */ }
+  }
+  if (navigator.onLine === false) return null;
+  try {
+    const r = await signInAccount(acct.email, password, null);
+    if (rec?.dirty) toast('Changes made on this device before the password change could not be kept.');
+    return r;
+  } catch (e) {
+    if (e.kind === 'auth') return null;
+    throw e;
+  }
+}
+
+function renderUnlockCloud(acct, message) {
+  const pw = h('input', { type: 'password', autocomplete: 'current-password', maxlength: 128, id: 'pw', required: true });
+  const err = h('p', { class: 'form-error', role: 'alert' }, message || '');
+  const btn = h('button', { type: 'submit', class: 'btn primary wide' }, 'Unlock');
+  const form = h('form', { class: 'form', novalidate: true },
+    h('p', { class: 'acct-line' }, '☁ ', acct.email),
+    h('input', { type: 'email', value: acct.email, autocomplete: 'username', hidden: true, 'aria-hidden': 'true', tabindex: -1 }),
+    h('label', { class: 'field', for: 'pw' }, h('span', { class: 'field-label' }, 'Password'), pw), err, btn,
+    h('button', { type: 'button', class: 'link-btn', onclick: () => renderStart(true) }, 'Use another account'),
+    h('button', { type: 'button', class: 'link-btn', onclick: () => forgotCloud(acct) }, 'Forgot password?'));
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    err.textContent = '';
+    const { info, wait } = await checkLockout();
+    if (wait > 0) { err.textContent = `Too many attempts. Try again in ${wait}s.`; return; }
+    btn.disabled = true; btn.textContent = 'Unlocking…';
+    try {
+      const r = await unlockCloud(acct, pw.value);
+      if (!r) {
+        err.textContent = await registerFail(info, 'password');
+        btn.disabled = false; btn.textContent = 'Unlock';
+        pw.select();
+        return;
+      }
+      if (!r.local) { await enterCloud(r); return; }
+      await store.del('lock');
+      Object.assign(state, { key: r.key, salt: r.salt, iterations: r.iterations, data: r.data, mode: 'cloud', acct, session: r.session });
+      state.sync = { status: 'idle', dirty: r.dirty, last: 0 };
+      startSession();
+      if (r.session) sync(); else setStatus('signedout');
+    } catch (ex) {
+      err.textContent = cloudMessage(ex);
+      btn.disabled = false; btn.textContent = 'Unlock';
+    }
+  });
+  lockShell(form);
+  pw.focus();
+}
+
+async function forgotCloud(acct) {
+  const ok = await confirmBox('Your password is also the key that encrypts your data, so nobody can reset it. If it is really lost, the data cannot be recovered. You can remove this account from this device and create a new one.',
+    { title: 'Forgot your password?', okLabel: 'Remove from this device', danger: true, requireText: 'REMOVE' });
   if (!ok) return;
-  await store.clearAll();
-  location.reload();
+  await removeAccount(acct.uid);
+  renderStart(true);
+}
+
+async function forgotPasscode() {
+  const ok = await confirmBox('Without the passcode the data on this device cannot be decrypted. You can erase the device-only data and start again, then restore an older backup if you know its passcode.',
+    { title: 'Reset device-only data?', okLabel: 'Erase device-only data', danger: true, requireText: 'ERASE' });
+  if (!ok) return;
+  await store.del('vault');
+  await store.del('lock');
+  renderStart(true);
 }
 
 function lock(reason) {
-  state.key = null; state.data = null; state.salt = null;
+  const { mode, acct } = state;
+  Object.assign(state, { key: null, data: null, salt: null, index: null, session: null });
+  state.sync = { status: 'idle', dirty: false, last: 0 };
   clearTimeout(idleTimer);
+  clearTimeout(syncTimer);
   document.querySelectorAll('dialog').forEach((d) => d.close());
-  renderUnlock(reason);
+  if (mode === 'cloud' && acct) renderUnlockCloud(acct, reason);
+  else renderUnlock(reason);
 }
 
 function resetIdle() {
@@ -217,8 +624,12 @@ function resetIdle() {
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { hiddenAt = Date.now(); return; }
   if (state.data && hiddenAt && Date.now() - hiddenAt > state.data.settings.autoLockMin * 60_000) lock('Locked while away.');
+  else scheduleSync(300);
   hiddenAt = null;
 });
+addEventListener('online', () => scheduleSync(300));
+addEventListener('offline', () => { if (state.mode === 'cloud' && state.key) setStatus('offline'); });
+setInterval(() => { if (state.mode === 'cloud' && state.key && !document.hidden) sync(); }, 5 * 60_000);
 
 let resizeTimer;
 addEventListener('resize', () => {
@@ -227,6 +638,8 @@ addEventListener('resize', () => {
 });
 
 function startSession() {
+  state.view = 'home'; // each unlock (possibly a different person) starts on the overview
+  state.index = buildIndex(D());
   setCurrency(D().settings.currency);
   runRecurring();
   resetIdle();
@@ -236,8 +649,12 @@ function startSession() {
 // ---------------------------------------------------------------------------
 // Domain logic
 // ---------------------------------------------------------------------------
+// Same rule + same month always gives the same id, so two devices generating the
+// entry while offline end up with one entry after syncing, not two.
+const autoId = (ruleId, mk) => `${ruleId.slice(0, 28)}${Number(mk.replace('-', '')).toString(16).padStart(8, '0')}`;
+
 function txnFromRule(r, date) {
-  return { id: uid(), date, type: r.type, amount: r.amount, category: r.category, note: r.name, ruleId: r.id,
+  return { id: autoId(r.id, date.slice(0, 7)), date, type: r.type, amount: r.amount, category: r.category, note: r.name, ruleId: r.id,
     goalId: r.link?.kind === 'goal' ? r.link.id : undefined };
 }
 
@@ -246,18 +663,23 @@ function runRecurring() {
   const now = new Date();
   const cur = F.monthKey(now);
   let added = 0;
+  let advanced = false;
+  const existing = new Set(D().transactions.map((t) => t.id));
   for (const r of D().recurring) {
     if (!r.active) continue;
     let m = r.last ? F.addMonths(r.last, 1) : r.from;
     for (let guard = 0; guard < 240 && m <= cur && (!r.until || m <= r.until); guard++) {
       const day = Math.min(r.day, F.daysInMonth(m));
       if (m === cur && day > now.getDate()) break;
-      D().transactions.push(txnFromRule(r, `${m}-${F.pad(day)}`));
+      const t = txnFromRule(r, `${m}-${F.pad(day)}`);
+      // Skip if another device already added it, or the user deleted it.
+      if (!existing.has(t.id) && !D().deleted[t.id]) { D().transactions.push(t); existing.add(t.id); added++; }
       r.last = m;
-      added++;
+      advanced = true;
       m = F.addMonths(m, 1);
     }
   }
+  if (advanced && !added) persist();
   if (added) {
     persist();
     toast(`${added} recurring ${added > 1 ? 'entries' : 'entry'} added`);
@@ -559,9 +981,11 @@ function render() {
   clear(root).append(
     h('header', { class: 'topbar' },
       h('h1', null, TITLES[state.view]),
-      h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Lock now', title: 'Lock now', onclick: () => lock() }, '🔒')),
+      h('div', { class: 'topbar-right' },
+        state.mode === 'cloud' ? h('button', { type: 'button', id: 'sync-status', class: `sync ${state.sync.status}`, title: 'Sync now', onclick: () => sync() }, STATUS_TEXT[state.sync.status] || '') : null,
+        h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Lock now', title: 'Lock now', onclick: () => lock() }, '🔒'))),
     h('main', { class: 'content' }, view),
-    state.view !== 'settings' ? h('button', { class: 'fab', type: 'button', 'aria-label': 'Add entry', onclick: () => txnForm() }, '+') : null,
+    state.view !== 'settings' ? h('button', { class: 'fab', type: 'button', 'aria-label': 'Add entry', onclick: () => txnForm() }, '+') : '',
     h('nav', { class: 'tabbar', 'aria-label': 'Sections' }, NAV.map(([id, label, icon]) =>
       h('button', { type: 'button', class: state.view === id ? 'on' : '', 'aria-current': state.view === id ? 'page' : null,
         onclick: () => { state.view = id; render(); scrollTo(0, 0); } },
@@ -895,22 +1319,158 @@ function settingsView() {
   const d = D();
   const row = (label, sub, onclick, cls = '') => h('li', null, h('button', { type: 'button', class: `list-row as-btn ${cls}`, onclick },
     h('div', null, h('div', null, label), sub ? h('div', { class: 'muted small' }, sub) : null), h('span', { 'aria-hidden': 'true' }, '›')));
+  const isCloud = state.mode === 'cloud';
+  const syncSub = () => {
+    const s = state.sync;
+    if (s.status === 'synced' && s.last) return `Synced at ${new Date(s.last).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+    return STATUS_TEXT[s.status] || 'Not synced yet';
+  };
+  let account = null;
+  if (isCloud) {
+    account = card('Account', h('ul', { class: 'list' },
+      h('li', { class: 'list-row' }, h('div', null, h('div', null, state.acct.email), h('div', { class: 'muted small' }, 'Signed in · data encrypted before sync'))),
+      state.sync.status === 'signedout'
+        ? row('Sign in again', 'Your session expired — sign in to resume syncing', reauthForm)
+        : row('Sync now', syncSub(), async () => { await sync(); render(); }),
+      row('Change password', 'Re-encrypts your data on all devices', changeCloudPasswordForm),
+      row('Sign out of this device', 'Your data stays in your account', signOutDevice),
+      row('Delete account', 'Permanently deletes your synced data', deleteCloudAccount, 'danger-text')));
+  } else if (cloud.enabled) {
+    account = card('Cloud sync', h('p', { class: 'muted small' }, 'Off — data is only on this device. Turn on sync to use FinTrack on your other devices. Your data is encrypted before upload.'),
+      h('button', { type: 'button', class: 'btn primary', onclick: enableSyncForm }, 'Turn on sync'));
+  }
   return [
+    account,
     card('Preferences', h('ul', { class: 'list' },
       row('Monthly savings target', d.settings.savingsTarget ? money(d.settings.savingsTarget) : 'Not set', savingsTargetForm),
       row('Currency', d.settings.currency, currencyForm),
       row('Auto-lock', `After ${d.settings.autoLockMin} min of inactivity`, autoLockForm),
       row('Categories', 'Add or remove categories', categoriesForm))),
     card('Security', h('ul', { class: 'list' },
-      row('Change passcode', null, changePasscodeForm),
-      row('Lock now', null, () => lock()))),
+      isCloud ? null : row('Change passcode', null, changePasscodeForm),
+      row('Lock now', null, () => lock()),
+      cloud.enabled ? row('Switch user', 'Lock and pick another account', () => { lock(); renderStart(true); }) : null)),
     card('Backup', h('ul', { class: 'list' },
-      row('Export encrypted backup', 'A .json file only your passcode can open', exportBackup),
-      row('Restore from backup', 'Replaces the data on this device', importBackup),
+      row('Export encrypted backup', `A .json file only your ${isCloud ? 'password' : 'passcode'} can open`, exportBackup),
+      row('Restore from backup', isCloud ? 'Replaces your data on all your devices' : 'Replaces the data on this device', importBackup),
       row('Export transactions to CSV', 'Unencrypted — open in Excel', exportCsv))),
-    card('Danger zone', h('ul', { class: 'list' }, row('Erase all data', 'Removes everything from this device', eraseAll, 'danger-text'))),
-    h('p', { class: 'muted small center' }, 'FinTrack keeps all data encrypted (AES-256-GCM) in this browser. Nothing is sent to any server. Export a backup regularly — clearing browser data deletes it.'),
+    isCloud ? null : card('Danger zone', h('ul', { class: 'list' }, row('Erase device-only data', 'Removes this device-only data', eraseAll, 'danger-text'))),
+    h('p', { class: 'muted small center' }, isCloud
+      ? 'Your data is encrypted (AES-256-GCM) on this device before it is synced. The server only stores ciphertext and never sees your password.'
+      : 'FinTrack keeps all data encrypted (AES-256-GCM) in this browser. Nothing is sent to any server. Export a backup regularly — clearing browser data deletes it.'),
   ];
+}
+
+// ---- Account actions ----
+function enableSyncForm() {
+  openForm({
+    title: 'Turn on sync',
+    intro: `Your current data moves into the account. The account password replaces your passcode and also encrypts your data — nobody can reset it, so keep backups.`,
+    values: { kind: 'signup' },
+    fields: [
+      { name: 'kind', label: 'I want to', type: 'select', options: [['signup', 'Create a new account'], ['signin', 'Sign in to my existing account (merge)']] },
+      { name: 'email', label: 'Email', type: 'email' },
+      { name: 'password', label: `Password (at least ${MIN_CLOUD_PW} characters for new accounts)`, type: 'password', min: 1, autocomplete: 'new-password' },
+      { name: 'confirm', label: 'Confirm password', type: 'password', min: 1, autocomplete: 'new-password', showIf: (v) => v.kind === 'signup' },
+    ],
+    submitLabel: 'Turn on sync',
+    validate: (v) => {
+      if (v.kind === 'signup' && v.password.length < MIN_CLOUD_PW) throw new FieldError(`Use at least ${MIN_CLOUD_PW} characters.`);
+      if (v.kind === 'signup' && v.password !== v.confirm) throw new FieldError('The passwords do not match.');
+    },
+    onSubmit: async (v) => {
+      let r;
+      try {
+        r = v.kind === 'signup' ? await createAccount(v.email, v.password, state.data) : await signInAccount(v.email, v.password, state.data);
+      } catch (e) { throw new FieldError(cloudMessage(e)); }
+      await saveChain;
+      await enterCloud(r);
+      await store.del('vault');
+      toast('Sync is on. Use the same email and password on your other devices.');
+    },
+  });
+}
+
+function reauthForm() {
+  openForm({
+    title: 'Sign in again',
+    fields: [{ name: 'password', label: 'Password', type: 'password', min: 1 }],
+    submitLabel: 'Sign in',
+    onSubmit: async (v) => {
+      try {
+        state.session = await cloud.signIn(state.acct.email, await authSecret(state.acct.email, v.password));
+      } catch (e) { throw new FieldError(cloudMessage(e)); }
+      if (state.session.uid !== state.acct.uid) { state.session = null; throw new FieldError('That password belongs to a different account.'); }
+      await saveSession();
+      await sync();
+      render();
+    },
+  });
+}
+
+function changeCloudPasswordForm() {
+  openForm({
+    title: 'Change password',
+    intro: 'Your data is re-encrypted with the new password. Other devices will ask for the new password, and older backups still need the old one. You need to be online.',
+    fields: [
+      { name: 'current', label: 'Current password', type: 'password', min: 1 },
+      { name: 'next', label: `New password (at least ${MIN_CLOUD_PW} characters)`, type: 'password', min: MIN_CLOUD_PW, autocomplete: 'new-password' },
+      { name: 'confirm', label: 'Confirm new password', type: 'password', min: MIN_CLOUD_PW, autocomplete: 'new-password' },
+    ],
+    validate: (v) => { if (v.next !== v.confirm) throw new FieldError('New passwords do not match.'); },
+    onSubmit: async (v) => {
+      const { acct } = state;
+      const rec = await store.get(acctKey(acct.uid));
+      try { await unseal(await deriveKey(v.current, fromB64(rec.vault.salt), rec.vault.iterations), rec.vault); } catch { throw new FieldError('Current password is wrong.'); }
+      await sync();
+      if (state.sync.status !== 'synced') throw new FieldError('Could not reach the server. Try again when you are online.');
+      try {
+        await cloud.setPassword(await accessToken(), await authSecret(acct.email, v.next));
+      } catch (e) { throw new FieldError(cloudMessage(e)); }
+      const salt = newSalt();
+      const key = await deriveKey(v.next, salt, ITERATIONS);
+      Object.assign(state, { key, salt, iterations: ITERATIONS });
+      await queue(async () => { const r = await store.get(acctKey(acct.uid)); r.pendingRekey = true; await store.put(acctKey(acct.uid), r); });
+      await persist();
+      await saveSession();
+      await sync();
+      render();
+      toast(state.sync.status === 'synced' ? 'Password changed.' : 'Password changed. Your data will finish syncing when you are online.');
+    },
+  });
+}
+
+async function signOutDevice() {
+  if (state.sync.dirty) await sync();
+  const warn = state.sync.dirty ? ' Some recent changes have NOT been synced yet and will be lost.' : '';
+  const ok = await confirmBox(`This removes your data from this device. It stays in your account, and you can sign in again any time.${warn}`,
+    { title: 'Sign out of this device?', okLabel: 'Sign out', danger: !!warn });
+  if (!ok) return;
+  const { acct, session } = state;
+  if (session) await cloud.signOut(session.access);
+  await saveChain;
+  lock();
+  await removeAccount(acct.uid);
+  state.acct = null;
+  state.mode = 'local';
+  renderStart(true);
+}
+
+async function deleteCloudAccount() {
+  const ok = await confirmBox('This permanently deletes your account and all synced data from the server and this device. Export a backup first if you might need it.',
+    { title: 'Delete account?', okLabel: 'Delete account', danger: true, requireText: 'DELETE' });
+  if (!ok) return;
+  try {
+    await cloud.deleteAccount(await accessToken());
+  } catch (e) { toast(cloudMessage(e)); return; }
+  const { acct } = state;
+  await saveChain;
+  lock();
+  await removeAccount(acct.uid);
+  state.acct = null;
+  state.mode = 'local';
+  renderStart(true);
+  toast('Your account was deleted.');
 }
 
 function savingsTargetForm() {
@@ -1034,12 +1594,13 @@ async function exportCsv() {
 }
 
 async function eraseAll() {
-  const ok = await confirmBox('This deletes all data on this device. Export a backup first if you might need it.', { title: 'Erase all data?', okLabel: 'Erase', danger: true, requireText: 'ERASE' });
+  const ok = await confirmBox('This deletes the device-only data. Export a backup first if you might need it. Signed-in accounts on this device are not affected.', { title: 'Erase device-only data?', okLabel: 'Erase', danger: true, requireText: 'ERASE' });
   if (!ok) return;
-  state.key = null; state.data = null;
   await saveChain;
-  await store.clearAll();
-  location.reload();
+  lock();
+  await store.del('vault');
+  await store.del('lock');
+  renderStart(true);
 }
 
 boot().catch((e) => {

@@ -43,6 +43,16 @@ export async function deriveKey(passcode, salt, iterations = ITERATIONS) {
   );
 }
 
+// Login secret sent to Supabase instead of the real password. Deterministic per email so
+// any device can sign in, but derived with a different salt from the encryption key, so
+// the server can never turn it into the key that decrypts the vault.
+export async function authSecret(email, password) {
+  const salt = new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(`fintrack-auth-v1:${email}`)));
+  const base = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: ITERATIONS, hash: 'SHA-256' }, base, 256);
+  return toB64(new Uint8Array(bits));
+}
+
 export async function seal(key, salt, iterations, data) {
   const iv = crypto.getRandomValues(new Uint8Array(12)); // fresh IV for every save
   const ct = new Uint8Array(
