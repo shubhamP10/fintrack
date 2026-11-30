@@ -1,0 +1,13 @@
+# Never commit exported data or secrets
+fintrack-backup-*.json
+fintrack-transactions-*.csv
+*.csv
+.env
+.env.*
+*.pem
+*.key
+credentials*
+secrets*
+__pycache__/
+.DS_Store
+Thumbs.db
