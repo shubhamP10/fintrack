@@ -196,10 +196,11 @@ export function openForm({ title, intro, fields, values = {}, submitLabel = 'Sav
   const raw = () => Object.fromEntries(rows.map(({ f, input }) => [f.name, f.type === 'checkbox' ? input.checked : input.value]));
 
   function refresh(first = false) {
-    const cur = raw();
     for (const { f, wrap, input } of rows) {
       if (f.type === 'select') {
-        const opts = typeof f.options === 'function' ? f.options(cur) : f.options;
+        // Read values afresh for each select, so a dependent list (e.g. Category) sees
+        // the value an earlier select (e.g. Type) was just given.
+        const opts = typeof f.options === 'function' ? f.options(raw()) : f.options;
         const prev = first ? String(values[f.name] ?? '') : input.value;
         clear(input);
         for (const o of opts) input.append(h('option', { value: optVal(o) }, optLabel(o)));

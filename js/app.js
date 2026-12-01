@@ -58,6 +58,56 @@ const isId = (v) => typeof v === 'string' && /^[0-9a-f-]{36}$/.test(v);
 const isMk = (v) => typeof v === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(v);
 const ts = (v) => num(v, 0, 1e14) ?? 0;
 
+// ---- Recurring rules ----
+// A rule repeats every `freq` months (1 monthly, 3 quarterly, 6 half-yearly, 12 yearly)
+// starting on `start`, optionally until `end`. `last` = date of the last entry added.
+const FREQS = [[1, 'Monthly'], [3, 'Quarterly'], [6, 'Half-yearly'], [12, 'Yearly']];
+const freqLabel = (f) => (FREQS.find((x) => x[0] === f) || FREQS[0])[1];
+const atDay = (mk, day) => `${mk}-${F.pad(Math.min(day, F.daysInMonth(mk)))}`;
+
+// Older versions stored day/from/until/last as months; those fields are also kept up to date
+// so a device still running an older version doesn't drop the rule while it updates.
+function withCompat(r) {
+  return { ...r, day: Number(r.start.slice(8, 10)), from: r.start.slice(0, 7), until: r.end ? r.end.slice(0, 7) : null };
+}
+
+function normRule(r) {
+  if (!r || !isId(r.id) || !TYPES[r.type] || !num(r.amount, 0.01)) return null;
+  let start, end, last;
+  if (F.validDate(r.start)) {
+    start = r.start;
+    end = F.validDate(r.end) ? r.end : null;
+    const day = Number(start.slice(8, 10));
+    last = F.validDate(r.last) ? r.last : isMk(r.last) ? atDay(r.last, day) : null;
+  } else if (Number.isInteger(r.day) && r.day >= 1 && r.day <= 31 && isMk(r.from)) { // older format
+    start = atDay(r.from, r.day);
+    end = isMk(r.until) ? atDay(r.until, r.day) : null;
+    last = isMk(r.last) ? atDay(r.last, r.day) : null;
+  } else {
+    return null;
+  }
+  return withCompat({
+    id: r.id, name: str(r.name) || 'Recurring', type: r.type, amount: r.amount, category: str(r.category, 40) || 'Other',
+    freq: [1, 3, 6, 12].includes(r.freq) ? r.freq : 1, start, end: end && end >= start ? end : null, last, active: r.active !== false,
+    link: r.link && ['loan', 'inv', 'goal'].includes(r.link.kind) && isId(r.link.id) ? { kind: r.link.kind, id: r.link.id } : null, u: ts(r.u),
+  });
+}
+
+const ruleDate = (r, k) => F.nthMonthly(r.start, k * r.freq);
+
+// First due date strictly after `afterISO` (the first ever when afterISO is null).
+function nextOccurrence(r, afterISO) {
+  if (!afterISO || afterISO < r.start) return r.start;
+  let k = Math.max(0, Math.floor(F.monthsDiff(r.start.slice(0, 7), afterISO.slice(0, 7)) / r.freq));
+  while (ruleDate(r, k) <= afterISO) k++;
+  return ruleDate(r, k);
+}
+
+// First due date of a schedule (starting firstISO, every freq months) on or after dateISO.
+function firstOnOrAfter(firstISO, dateISO, freq = 1) {
+  return nextOccurrence({ start: firstISO, freq }, F.addDays(dateISO, -1));
+}
+
 function normalize(d) {
   if (!d || typeof d !== 'object') throw new Error('Invalid data');
   const out = defaultData();
@@ -73,10 +123,7 @@ function normalize(d) {
   out.transactions = arr(d.transactions, MAX_TXNS).filter((t) => t && isId(t.id) && F.validDate(t.date) && TYPES[t.type] && num(t.amount, 0.01))
     .map((t) => ({ id: t.id, date: t.date, type: t.type, amount: t.amount, category: str(t.category, 40) || 'Other', note: str(t.note, 120),
       ruleId: isId(t.ruleId) ? t.ruleId : undefined, goalId: isId(t.goalId) ? t.goalId : undefined, u: ts(t.u) }));
-  out.recurring = arr(d.recurring).filter((r) => r && isId(r.id) && TYPES[r.type] && num(r.amount, 0.01) && Number.isInteger(r.day) && r.day >= 1 && r.day <= 31 && isMk(r.from))
-    .map((r) => ({ id: r.id, name: str(r.name) || 'Recurring', type: r.type, amount: r.amount, category: str(r.category, 40) || 'Other', day: r.day,
-      from: r.from, until: isMk(r.until) ? r.until : null, last: isMk(r.last) ? r.last : null, active: r.active !== false,
-      link: r.link && ['loan', 'inv', 'goal'].includes(r.link.kind) && isId(r.link.id) ? { kind: r.link.kind, id: r.link.id } : null, u: ts(r.u) }));
+  out.recurring = arr(d.recurring).map(normRule).filter(Boolean);
   out.loans = arr(d.loans).filter((l) => l && isId(l.id) && num(l.principal, 1) && num(l.rate, 0, 100) != null && Number.isInteger(l.tenure) && l.tenure >= 1 && l.tenure <= 600 && F.validDate(l.firstEmi))
     .map((l) => ({ id: l.id, name: str(l.name) || 'Loan', lender: str(l.lender), principal: l.principal, rate: l.rate, tenure: l.tenure, firstEmi: l.firstEmi, ruleId: isId(l.ruleId) ? l.ruleId : null, u: ts(l.u) }));
   out.investments = arr(d.investments).filter((i) => i && isId(i.id) && ['SIP', 'RD', 'FD', 'Other'].includes(i.type) && num(i.amount, 0.01) && F.validDate(i.startDate))
@@ -86,7 +133,7 @@ function normalize(d) {
       ruleId: isId(i.ruleId) ? i.ruleId : null, u: ts(i.u) }));
   out.goals = arr(d.goals).filter((g) => g && isId(g.id) && num(g.target, 1))
     .map((g) => ({ id: g.id, name: str(g.name) || 'Goal', target: g.target, targetDate: F.validDate(g.targetDate) ? g.targetDate : null,
-      initial: num(g.initial) ?? 0, ruleId: isId(g.ruleId) ? g.ruleId : null, u: ts(g.u) }));
+      initial: num(g.initial, -1e12, 1e12) ?? 0, ruleId: isId(g.ruleId) ? g.ruleId : null, u: ts(g.u) }));
   if (d.budgets && typeof d.budgets === 'object') {
     for (const [k, v] of Object.entries(d.budgets)) if (out.categories.expense.includes(k) && num(v, 1)) out.budgets[k] = v;
   }
@@ -750,23 +797,20 @@ function txnFromRule(r, date) {
 
 // Adds any recurring entries that have fallen due since they last ran.
 function runRecurring() {
-  const now = new Date();
-  const cur = F.monthKey(now);
+  const today = F.todayISO();
   let added = 0;
   let advanced = false;
   const existing = new Set(D().transactions.map((t) => t.id));
   for (const r of D().recurring) {
     if (!r.active) continue;
-    let m = r.last ? F.addMonths(r.last, 1) : r.from;
-    for (let guard = 0; guard < 240 && m <= cur && (!r.until || m <= r.until); guard++) {
-      const day = Math.min(r.day, F.daysInMonth(m));
-      if (m === cur && day > now.getDate()) break;
-      const t = txnFromRule(r, `${m}-${F.pad(day)}`);
+    let due = nextOccurrence(r, r.last);
+    for (let guard = 0; guard < 600 && due <= today && (!r.end || due <= r.end); guard++) {
+      const t = txnFromRule(r, due);
       // Skip if another device already added it, or the user deleted it.
       if (!existing.has(t.id) && !D().deleted[t.id]) { D().transactions.push(t); existing.add(t.id); added++; }
-      r.last = m;
+      r.last = due;
       advanced = true;
-      m = F.addMonths(m, 1);
+      due = nextOccurrence(r, due);
     }
   }
   if (advanced && !added) persist();
@@ -792,13 +836,9 @@ function goalSaved(g) {
 }
 
 function nextRuleDate(r, today) {
-  let m = r.last ? F.addMonths(r.last, 1) : r.from;
-  for (let i = 0; i < 3; i++, m = F.addMonths(m, 1)) {
-    if (r.until && m > r.until) return null;
-    const d = `${m}-${F.pad(Math.min(r.day, F.daysInMonth(m)))}`;
-    if (d >= today) return d;
-  }
-  return null;
+  let d = nextOccurrence(r, r.last);
+  for (let guard = 0; guard < 600 && d < today; guard++) d = nextOccurrence(r, d);
+  return r.end && d > r.end ? null : d;
 }
 
 function upcoming(days = 30) {
@@ -840,13 +880,13 @@ function syncRule(d, owner, kind, spec) {
     d.recurring.push(rule);
     owner.ruleId = rule.id;
   }
-  Object.assign(rule, spec);
+  Object.assign(rule, withCompat({ freq: 1, ...spec }));
 }
 
-function defaultFromMonth(day) {
-  const now = new Date();
-  const cur = F.monthKey(now);
-  return day >= now.getDate() ? cur : F.addMonths(cur, 1);
+// Start date for auto-entries of a monthly schedule beginning firstISO: the first due date in
+// `fromMonth` or later, or — when no month is given — the next one due from today.
+function autoStart(firstISO, fromMonth) {
+  return firstOnOrAfter(firstISO, fromMonth ? `${fromMonth}-01` : F.todayISO());
 }
 
 // ---------------------------------------------------------------------------
@@ -888,7 +928,7 @@ function loanForm(loan) {
   openForm({
     title: loan ? 'Edit loan' : 'Add loan',
     intro: 'The EMI is worked out for you and added as a monthly expense automatically.',
-    values: loan ? { ...loan, auto: !!loan.ruleId, from: D().recurring.find((r) => r.id === loan.ruleId)?.from } : { firstEmi: today, auto: true },
+    values: loan ? { ...loan, auto: !!loan.ruleId, from: D().recurring.find((r) => r.id === loan.ruleId)?.start?.slice(0, 7) } : { firstEmi: today, auto: true },
     fields: [
       { name: 'name', label: 'Loan name', type: 'text', placeholder: 'Home loan' },
       { name: 'lender', label: 'Lender', type: 'text', required: false },
@@ -905,12 +945,8 @@ function loanForm(loan) {
       if (!l) { l = { id: uid(), ruleId: null }; d.loans.push(l); }
       Object.assign(l, { name: v.name, lender: v.lender || '', principal: v.principal, rate: v.rate, tenure: v.tenure, firstEmi: v.firstEmi });
       const sm = F.loanSummary(l);
-      const day = Number(v.firstEmi.slice(8, 10));
-      const startMk = v.firstEmi.slice(0, 7);
-      let from = v.from || defaultFromMonth(day);
-      if (from < startMk) from = startMk;
       syncRule(d, l, 'loan', v.auto ? { name: `EMI · ${v.name}`, type: 'expense', category: d.categories.expense.includes('EMI') ? 'EMI' : d.categories.expense[0],
-        amount: Math.round(sm.emi), day, from, until: sm.endDate.slice(0, 7) } : null);
+        amount: Math.round(sm.emi), freq: 1, start: autoStart(v.firstEmi, v.from), end: sm.endDate } : null);
       runRecurring();
     }),
     onDelete: loan ? async () => {
@@ -944,7 +980,7 @@ function investmentForm(inv, type = 'SIP') {
   }
   openForm({
     title: `${inv ? 'Edit' : 'Add'} ${t === 'Other' ? 'investment' : t}`,
-    values: inv ? { ...inv, comp: String(inv.comp), auto: !!inv.ruleId, from: rule?.from } : { startDate: today, auto: true, comp: '4' },
+    values: inv ? { ...inv, comp: String(inv.comp), auto: !!inv.ruleId, from: rule?.start?.slice(0, 7) } : { startDate: today, auto: true, comp: '4' },
     fields,
     onSubmit: (v) => commit((d) => {
       let i = inv ? d.investments.find((x) => x.id === inv.id) : null;
@@ -954,13 +990,11 @@ function investmentForm(inv, type = 'SIP') {
         endDate: v.endDate ?? null, comp: v.comp != null ? Number(v.comp) : 4, currentValue: v.currentValue ?? null });
       if (cvChanged) i.valueAsOf = today;
       if (monthly) {
-        const day = Number(v.startDate.slice(8, 10));
-        let from = v.from || defaultFromMonth(day);
-        if (from < v.startDate.slice(0, 7)) from = v.startDate.slice(0, 7);
-        let until = null;
-        if (t === 'RD' && v.tenure) until = F.nthMonthly(v.startDate, v.tenure - 1).slice(0, 7);
-        if (t === 'SIP' && v.endDate) until = v.endDate.slice(0, 7);
-        syncRule(d, i, 'inv', v.auto ? { name: `${t} · ${v.name}`, type: 'saving', category: d.categories.saving.includes(t) ? t : d.categories.saving[0], amount: v.amount, day, from, until } : null);
+        let end = null;
+        if (t === 'RD' && v.tenure) end = F.nthMonthly(v.startDate, v.tenure - 1);
+        if (t === 'SIP' && v.endDate) end = v.endDate;
+        syncRule(d, i, 'inv', v.auto ? { name: `${t} · ${v.name}`, type: 'saving', category: d.categories.saving.includes(t) ? t : d.categories.saving[0],
+          amount: v.amount, freq: 1, start: autoStart(v.startDate, v.from), end } : null);
         runRecurring();
       } else if (v.record) {
         const cat = d.categories.saving.includes(t) ? t : d.categories.saving[d.categories.saving.length - 1];
@@ -977,24 +1011,37 @@ function investmentForm(inv, type = 'SIP') {
 
 function goalForm(goal) {
   const rule = goal?.ruleId ? D().recurring.find((r) => r.id === goal.ruleId) : null;
+  const nextFirst = `${F.addMonths(F.monthKey(new Date()), 1)}-01`;
   openForm({
     title: goal ? 'Edit goal' : 'New goal',
-    values: goal ? { ...goal, monthly: rule?.amount, day: rule?.day ?? 1 } : { day: 1 },
+    values: goal
+      ? { ...goal, saved: F.round2(goalSaved(goal)), deduct: true, monthly: rule?.amount, autoStart: rule?.start ?? nextFirst }
+      : { deduct: true, autoStart: nextFirst },
     fields: [
       { name: 'name', label: 'Goal', type: 'text', placeholder: 'Goa trip, emergency fund…' },
       { name: 'target', label: 'Target amount', type: 'money', min: 1 },
       { name: 'targetDate', label: 'Target date', type: 'date', required: false },
-      { name: 'initial', label: 'Already saved', type: 'money', min: 0, required: false },
-      { name: 'monthly', label: 'Auto-save every month', type: 'money', required: false, hint: 'Adds a saving entry towards this goal each month.' },
-      { name: 'day', label: 'On day of month', type: 'int', min: 1, max: 31, showIf: (v) => v.monthly?.trim() },
+      { name: 'saved', label: goal ? 'Saved so far' : 'Amount to put aside now', type: 'money', min: 0, required: false,
+        hint: goal ? 'Change this to add to or take from the goal.' : 'Leave empty to start from zero.' },
+      { name: 'deduct', label: 'Deduct the amount added from this month\'s money (recorded as a saving today)', type: 'checkbox' },
+      { name: 'monthly', label: 'Auto-save every month', type: 'money', required: false, hint: 'Adds a saving towards this goal on each due date.' },
+      { name: 'autoStart', label: 'First auto-save on', type: 'date', showIf: (v) => v.monthly?.trim() },
     ],
     onSubmit: (v) => commit((d) => {
       let g = goal ? d.goals.find((x) => x.id === goal.id) : null;
-      if (!g) { g = { id: uid(), ruleId: null }; d.goals.push(g); }
-      Object.assign(g, { name: v.name, target: v.target, targetDate: v.targetDate, initial: v.initial ?? 0 });
-      const existing = g.ruleId ? d.recurring.find((r) => r.id === g.ruleId) : null;
+      if (!g) { g = { id: uid(), ruleId: null, initial: 0 }; d.goals.push(g); }
+      Object.assign(g, { name: v.name, target: v.target, targetDate: v.targetDate });
+      // Bring "saved so far" to the amount entered. Money added is recorded as a saving entry
+      // today (so it comes out of this month's money) unless the box is unticked.
+      const delta = F.round2((v.saved ?? 0) - goalSaved(g));
+      if (delta > 0 && v.deduct) {
+        d.transactions.push({ id: uid(), date: F.todayISO(), type: 'saving', amount: delta, goalId: g.id, note: `Saved for ${v.name}`,
+          category: d.categories.saving.includes('Goal') ? 'Goal' : d.categories.saving[0] });
+      } else if (delta !== 0) {
+        g.initial = F.round2((g.initial || 0) + delta);
+      }
       syncRule(d, g, 'goal', v.monthly ? { name: `Goal · ${v.name}`, type: 'saving', category: d.categories.saving.includes('Goal') ? 'Goal' : d.categories.saving[0],
-        amount: v.monthly, day: v.day || 1, from: existing?.from || defaultFromMonth(v.day || 1), until: v.targetDate ? v.targetDate.slice(0, 7) : null } : null);
+        amount: v.monthly, freq: 1, start: v.autoStart || nextFirst, end: v.targetDate || null } : null);
       runRecurring();
     }),
     onDelete: goal ? async () => {
@@ -1012,24 +1059,24 @@ function recurringForm(rule) {
   }
   openForm({
     title: rule ? 'Edit recurring entry' : 'New recurring entry',
-    intro: 'Salary, rent, subscriptions, insurance — added automatically every month.',
-    values: rule || { type: 'expense', day: 1, active: true, from: F.monthKey(new Date()) },
+    intro: 'Salary, rent, insurance premiums, subscriptions — added automatically on each due date.',
+    values: rule ? { ...rule, freq: String(rule.freq) } : { type: 'expense', freq: '1', active: true, start: F.todayISO() },
     fields: [
-      { name: 'name', label: 'Name', type: 'text', placeholder: 'Salary, rent, Netflix…' },
+      { name: 'name', label: 'Name', type: 'text', placeholder: 'Salary, rent, LIC premium, Netflix…' },
       { name: 'type', label: 'Type', type: 'select', options: Object.entries(TYPES) },
       { name: 'amount', label: 'Amount', type: 'money' },
       { name: 'category', label: 'Category', type: 'select', options: (v) => D().categories[v.type] || [] },
-      { name: 'day', label: 'Day of month', type: 'int', min: 1, max: 31 },
-      { name: 'from', label: 'From month', type: 'month' },
-      { name: 'until', label: 'Until month', type: 'month', required: false },
+      { name: 'freq', label: 'Repeats', type: 'select', options: FREQS.map(([n, l]) => [String(n), l]) },
+      { name: 'start', label: 'First payment date', type: 'date', hint: 'Later payments fall on the same day of the month.' },
+      { name: 'end', label: 'End date', type: 'date', required: false, hint: 'Leave empty if it has no end.' },
       { name: 'active', label: 'Active', type: 'checkbox' },
     ],
-    validate: (v) => { if (v.until && v.until < v.from) throw new FieldError('"Until" must be after "From".'); },
+    validate: (v) => { if (v.end && v.end < v.start) throw new FieldError('The end date must be after the first payment date.'); },
     onSubmit: (v) => commit((d) => {
       let r = rule ? d.recurring.find((x) => x.id === rule.id) : null;
       if (!r) { r = { id: uid(), last: null, link: null }; d.recurring.push(r); }
-      if (r.last && v.from > r.last) r.last = null;
-      Object.assign(r, { name: v.name, type: v.type, amount: v.amount, category: v.category, day: v.day, from: v.from, until: v.until, active: v.active });
+      Object.assign(r, withCompat({ ...r, name: v.name, type: v.type, amount: v.amount, category: v.category, freq: Number(v.freq),
+        start: v.start, end: v.end || null, active: v.active }));
       runRecurring();
     }),
     onDelete: rule ? async () => {
@@ -1038,10 +1085,6 @@ function recurringForm(rule) {
       return true;
     } : null,
   });
-}
-
-function goalAddMoney(goal) {
-  txnForm(null, { type: 'saving', category: D().categories.saving.includes('Goal') ? 'Goal' : D().categories.saving[0], goalId: goal.id, note: goal.name });
 }
 
 function budgetForm() {
@@ -1117,16 +1160,24 @@ function homeView() {
         h('button', { class: 'btn', type: 'button', onclick: () => goalForm() }, 'Add a goal'))));
   }
 
+  parts.push(card('Snapshot', h('div', { class: 'tiles' },
+    tile('Net worth', snap.netWorth, snap.netWorth < 0 ? 'neg' : ''),
+    tile('Investments', snap.invValue),
+    tile('Goal savings', snap.goalsSaved),
+    tile('Loans outstanding', snap.loanOut)),
+  snap.emiTotal ? h('p', { class: 'muted small' }, `EMIs: ${money(snap.emiTotal)} a month${t.income ? ` · ${Math.round((snap.emiTotal / t.income) * 100)}% of this month's income` : ''}`) : null));
+
   parts.push(card(monthLabel(mk),
     h('div', { class: 'tiles' }, tile('Money in', t.income), tile('Spent', t.expense), tile('Saved & invested', t.saving), tile('Left over', left, left < 0 ? 'neg' : 'pos'))));
 
-  const kept = t.income - t.expense;
+  // Monthly savings = what is left after spending AND after money put into SIPs, FDs and goals.
+  const kept = left;
   if (d.settings.savingsTarget > 0) {
     const pct = (kept / d.settings.savingsTarget) * 100;
     parts.push(card('Monthly savings target',
       h('div', { class: 'row-between' }, h('span', null, `${money(Math.max(0, kept))} of ${money(d.settings.savingsTarget)}`), h('span', { class: 'muted' }, pct >= 100 ? '✓ Target reached' : `${Math.max(0, Math.round(pct))}%`)),
       progress(pct, pct >= 100 ? 'ok' : 'neutral', 'Savings target'),
-      h('p', { class: 'muted small' }, 'Savings = money in − spending this month (includes what went into SIPs, FDs and goals).')));
+      h('p', { class: 'muted small' }, 'Savings = money in − spent − saved & invested this month (the "Left over" amount).')));
   } else {
     parts.push(h('button', { class: 'link-btn block', type: 'button', onclick: () => { state.view = 'settings'; render(); } }, 'Set a monthly savings target →'));
   }
@@ -1150,12 +1201,6 @@ function homeView() {
     }))));
   }
 
-  parts.push(card('Snapshot', h('div', { class: 'tiles' },
-    tile('Net worth', snap.netWorth, snap.netWorth < 0 ? 'neg' : ''),
-    tile('Investments', snap.invValue),
-    tile('Goal savings', snap.goalsSaved),
-    tile('Loans outstanding', snap.loanOut)),
-  snap.emiTotal ? h('p', { class: 'muted small' }, `EMIs: ${money(snap.emiTotal)} a month${t.income ? ` · ${Math.round((snap.emiTotal / t.income) * 100)}% of this month's income` : ''}`) : null));
 
   if (d.goals.length) {
     parts.push(card('Goals', d.goals.slice(0, 4).map((g) => {
@@ -1323,8 +1368,7 @@ function goalsPane() {
         need && rule && rule.amount < need ? h('p', { class: 'status near small' }, `! Auto-save is ${money(need - rule.amount)} a month short of the target date.`) : null,
         pct >= 100 ? h('p', { class: 'status ok small' }, '✓ Goal reached') : null,
         h('div', { class: 'btn-row' },
-          h('button', { type: 'button', class: 'btn primary', onclick: () => goalAddMoney(g) }, 'Add money'),
-          h('button', { type: 'button', class: 'btn', onclick: () => goalForm(g) }, 'Edit')));
+          h('button', { type: 'button', class: 'btn', onclick: () => goalForm(g) }, 'Edit goal')));
     }),
     h('button', { type: 'button', class: 'btn wide', onclick: () => goalForm() }, '+ New goal'),
   ];
@@ -1341,7 +1385,7 @@ function recurringPane() {
       return h('li', null, h('button', { type: 'button', class: 'list-row as-btn', onclick: () => recurringForm(r) },
         h('div', null,
           h('div', null, r.name, r.link ? h('span', { class: 'badge' }, r.link.kind === 'inv' ? 'investment' : r.link.kind) : null, r.active ? null : h('span', { class: 'badge' }, 'paused')),
-          h('div', { class: 'muted small' }, `${r.category} · day ${r.day}${next ? ` · next ${dateLabel(next)}` : r.active ? ' · ended' : ''}`)),
+          h('div', { class: 'muted small' }, `${r.category} · ${freqLabel(r.freq)}${next ? ` · next ${dateLabel(next)}` : r.active ? ' · ended' : ''}`)),
         h('span', { class: `num amt ${r.type}` }, `${r.type === 'income' ? '+' : '−'}${money(r.amount)}`)));
     }))),
     add,
