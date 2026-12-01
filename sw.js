@@ -1,10 +1,10 @@
 // Offline support: network-first for this origin's files, falling back to the cache.
 // Only the static app shell is cached; user data never passes through here (it lives in IndexedDB, encrypted).
-const CACHE = 'fintrack-v4';
+const CACHE = 'fintrack-v5';
 const ASSETS = [
   './', './index.html', './styles.css', './manifest.webmanifest',
   './js/app.js', './js/crypto.js', './js/store.js', './js/finance.js', './js/ui.js', './js/charts.js',
-  './js/cloud.js', './js/config.js', './js/merge.js',
+  './js/cloud.js', './js/config.js', './js/merge.js', './js/advisor.js',
   './icons/icon.svg', './icons/icon-192.png', './icons/icon-512.png', './icons/maskable-512.png',
 ];
 

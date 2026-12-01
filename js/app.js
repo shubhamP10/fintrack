@@ -11,6 +11,7 @@ import {
   openForm, confirmBox, download, pickFile, FieldError, EMAIL_RE,
 } from './ui.js';
 import { cashFlowChart, categoryBars } from './charts.js';
+import { analyze, DEFAULT_NEEDS, setFormatter } from './advisor.js';
 
 // ---------------------------------------------------------------------------
 // State. The decrypted data, the key and the session live only in memory and are
@@ -44,7 +45,7 @@ const MAX_TXNS = 100_000;
 function defaultData() {
   return {
     version: 1,
-    settings: { currency: 'INR', autoLockMin: 5, savingsTarget: 0 },
+    settings: { currency: 'INR', autoLockMin: 5, savingsTarget: 0, needs: DEFAULT_NEEDS.slice() },
     categories: structuredClone(DEFAULT_CATS),
     transactions: [], recurring: [], loans: [], investments: [], goals: [], budgets: {},
     deleted: {}, su: 0,
@@ -115,6 +116,7 @@ function normalize(d) {
   out.settings.currency = CURRENCIES.includes(st.currency) ? st.currency : 'INR';
   out.settings.autoLockMin = [1, 2, 5, 10, 15, 30].includes(st.autoLockMin) ? st.autoLockMin : 5;
   out.settings.savingsTarget = num(st.savingsTarget) ?? 0;
+  out.settings.needs = Array.isArray(st.needs) ? [...new Set(st.needs.map((c) => str(c, 40)).filter(Boolean))].slice(0, 100) : DEFAULT_NEEDS.slice();
   for (const t of Object.keys(DEFAULT_CATS)) {
     const list = Array.isArray(d.categories?.[t]) ? d.categories[t].map((c) => str(c, 40)).filter(Boolean) : [];
     out.categories[t] = list.length ? [...new Set(list)].slice(0, 100) : DEFAULT_CATS[t].slice();
@@ -1009,14 +1011,14 @@ function investmentForm(inv, type = 'SIP') {
   });
 }
 
-function goalForm(goal) {
+function goalForm(goal, preset = {}) {
   const rule = goal?.ruleId ? D().recurring.find((r) => r.id === goal.ruleId) : null;
   const nextFirst = `${F.addMonths(F.monthKey(new Date()), 1)}-01`;
   openForm({
     title: goal ? 'Edit goal' : 'New goal',
     values: goal
       ? { ...goal, saved: F.round2(goalSaved(goal)), deduct: true, monthly: rule?.amount, autoStart: rule?.start ?? nextFirst }
-      : { deduct: true, autoStart: nextFirst },
+      : { deduct: true, autoStart: nextFirst, ...preset },
     fields: [
       { name: 'name', label: 'Goal', type: 'text', placeholder: 'Goa trip, emergency fund…' },
       { name: 'target', label: 'Target amount', type: 'money', min: 1 },
@@ -1104,13 +1106,13 @@ function budgetForm() {
 // ---------------------------------------------------------------------------
 // Views
 // ---------------------------------------------------------------------------
-const TITLES = { home: 'Overview', txns: 'Transactions', plans: 'Plans', reports: 'Reports', settings: 'Settings' };
-const NAV = [['home', 'Home', '⌂'], ['txns', 'Entries', '≡'], ['plans', 'Plans', '◎'], ['reports', 'Reports', '▤'], ['settings', 'Settings', '⚙']];
+const TITLES = { home: 'Overview', txns: 'Transactions', plans: 'Plans', advisor: 'Advisor', reports: 'Reports', settings: 'Settings' };
+const NAV = [['home', 'Home', '⌂'], ['txns', 'Entries', '≡'], ['plans', 'Plans', '◎'], ['advisor', 'Advisor', '✦'], ['reports', 'Reports', '▤'], ['settings', 'Settings', '⚙']];
 
 function render() {
   if (!state.data) return;
   const y = scrollY;
-  const view = { home: homeView, txns: txnsView, plans: plansView, reports: reportsView, settings: settingsView }[state.view]();
+  const view = { home: homeView, txns: txnsView, plans: plansView, advisor: advisorView, reports: reportsView, settings: settingsView }[state.view]();
   clear(root).append(
     h('header', { class: 'topbar' },
       h('h1', null, TITLES[state.view]),
@@ -1166,6 +1168,17 @@ function homeView() {
     tile('Goal savings', snap.goalsSaved),
     tile('Loans outstanding', snap.loanOut)),
   snap.emiTotal ? h('p', { class: 'muted small' }, `EMIs: ${money(snap.emiTotal)} a month${t.income ? ` · ${Math.round((snap.emiTotal / t.income) * 100)}% of this month's income` : ''}`) : null));
+
+  const adv = runAdvisor();
+  if (!adv.empty) {
+    const top = adv.actions[0];
+    parts.push(h('button', { type: 'button', class: 'card as-btn advisor-teaser', onclick: () => { state.view = 'advisor'; render(); scrollTo(0, 0); } },
+      h('div', { class: `score small-score ${scoreStatus(adv.score)}` }, h('span', { class: 'num' }, String(adv.score))),
+      h('div', null,
+        h('div', { class: 'strong' }, `Financial health: ${adv.grade}`),
+        h('div', { class: 'muted small' }, top.level === 'good' ? top.title : `Next step: ${top.title}`)),
+      h('span', { 'aria-hidden': 'true' }, '›')));
+  }
 
   parts.push(card(monthLabel(mk),
     h('div', { class: 'tiles' }, tile('Money in', t.income), tile('Spent', t.expense), tile('Saved & invested', t.saving), tile('Left over', left, left < 0 ? 'neg' : 'pos'))));
@@ -1406,6 +1419,169 @@ function budgetsPane() {
     }))) : empty('Set a monthly limit for categories like food, shopping or travel.'),
     h('button', { type: 'button', class: 'btn wide', onclick: budgetForm }, entries.length ? 'Edit budgets' : 'Set budgets'),
   ];
+}
+
+// ---------------------------------------------------------------------------
+// Advisor (all analysis runs on this device — see advisor.js)
+// ---------------------------------------------------------------------------
+const LEVEL = {
+  high: { icon: '▲', cls: 'over', label: 'Do first' },
+  medium: { icon: '!', cls: 'near', label: 'Important' },
+  low: { icon: '•', cls: 'info', label: 'Nice to do' },
+  good: { icon: '✓', cls: 'ok', label: 'Good' },
+};
+const pct = (x) => `${Math.round(x * 100)}%`;
+const monthsText = (m) => (m >= 24 ? `${(m / 12).toFixed(1)} years` : `${m} month${m === 1 ? '' : 's'}`);
+
+function runAdvisor() {
+  setFormatter(money);
+  return analyze(D(), F.todayISO(), D().settings.needs);
+}
+
+function scoreStatus(score) {
+  return score >= 80 ? 'ok' : score >= 60 ? 'neutral' : score >= 40 ? 'near' : 'over';
+}
+
+function advisorView() {
+  const a = runAdvisor();
+  if (a.empty) {
+    return empty(a.reason === 'no-income'
+      ? 'Add your income (for example salary as a recurring entry) so the advisor can work out a plan.'
+      : 'Add at least one month of income and spending, and the advisor will analyse it and suggest a plan.',
+    'Add an entry', () => txnForm());
+  }
+  const basisText = a.partial
+    ? `Based on ${monthLabel(a.basis[0])} so far — advice gets better after a full month.`
+    : `Based on your ${a.months === 1 ? monthLabel(a.basis[0]) : `average for ${monthLabel(a.basis[a.basis.length - 1], false)} – ${monthLabel(a.basis[0], false)}`} · income ${money(a.income)}/month`;
+
+  return [
+    // ---- Health score
+    card('Financial health',
+      h('div', { class: 'score-row' },
+        h('div', { class: `score ${scoreStatus(a.score)}` }, h('span', { class: 'num' }, String(a.score)), h('small', null, '/100')),
+        h('div', null, h('div', { class: `status ${scoreStatus(a.score) === 'neutral' ? 'info' : scoreStatus(a.score)}` }, a.grade), h('div', { class: 'muted small' }, basisText))),
+      h('div', { class: 'parts' }, a.parts.map((p) => h('div', { class: 'part' },
+        h('div', { class: 'row-between small' }, h('span', null, p.label), h('span', { class: `status ${p.s >= 0.8 ? 'ok' : p.s >= 0.5 ? 'near' : 'over'}` }, p.s >= 0.8 ? 'Good' : p.s >= 0.5 ? 'Fair' : 'Weak')),
+        progress(p.s * 100, p.s >= 0.8 ? 'ok' : p.s >= 0.5 ? 'near' : 'over', p.label))))),
+
+    // ---- Action plan
+    card('Your plan', h('ol', { class: 'actions' }, a.actions.map((x) => {
+      const lv = LEVEL[x.level];
+      return h('li', { class: 'action' },
+        h('span', { class: `lvl ${lv.cls}`, title: lv.label, 'aria-label': lv.label }, lv.icon),
+        h('div', null,
+          h('div', { class: 'action-title' }, x.title),
+          h('div', { class: 'muted small' }, x.detail),
+          x.applyBudgets ? h('button', { type: 'button', class: 'btn small-btn', onclick: () => applySuggestedBudgets(x.applyBudgets) }, 'Set these as monthly budgets') : null,
+          x.createEmergency ? h('button', { type: 'button', class: 'btn small-btn', onclick: () => goalForm(null, { name: 'Emergency fund', target: x.createEmergency.target, monthly: x.createEmergency.monthly || '' }) }, 'Create emergency fund goal') : null));
+    }))),
+
+    // ---- Budget split
+    card('Where your money goes',
+      a.split.map((s) => {
+        const okay = s.max ? s.pct <= s.target : s.pct >= s.target;
+        const fill = h('span', { class: `bar-fill ${okay ? 'ok' : s.pct > s.target + 0.1 || s.pct < 0 ? 'over' : 'near'}` });
+        fill.style.width = `${Math.max(0, Math.min(100, s.pct * 100))}%`;
+        const mark = h('span', { class: 'target-mark', title: `Target ${pct(s.target)}` });
+        mark.style.left = `${s.target * 100}%`;
+        return h('div', { class: 'split' },
+          h('div', { class: 'row-between' }, h('span', null, s.label), h('span', { class: 'num' }, `${money(s.amount)} · ${pct(s.pct)}`)),
+          h('div', { class: 'progress marked' }, fill, mark),
+          h('div', { class: `small status ${okay ? 'ok' : 'near'}` }, okay ? `✓ Within the ${s.max ? '≤' : '≥'}${pct(s.target)} guideline` : `! Guideline: ${s.max ? 'at most' : 'at least'} ${pct(s.target)}`));
+      }),
+      h('p', { class: 'muted small' }, 'Needs = ', D().settings.needs.join(', '), '. Everything else counts as wants. ',
+        h('button', { type: 'button', class: 'link-btn inline', onclick: needsForm }, 'Change'))),
+
+    // ---- Suggested monthly plan
+    card('Suggested monthly plan', h('div', { class: 'table-wrap' }, h('table', null,
+      h('thead', null, h('tr', null, h('th', null, ''), h('th', null, 'Now'), h('th', null, 'Suggested'))),
+      h('tbody', null, a.allocation.map((r) => h('tr', null,
+        h('td', null, r.label),
+        h('td', { class: 'num' }, r.now == null ? '—' : money(r.now)),
+        h('td', { class: 'num strong' }, money(r.suggested))))))),
+    h('p', { class: 'muted small' }, 'Out of your average monthly income. Savings already going into SIPs and goals are part of the bottom three rows.')),
+
+    // ---- Loans & EMIs
+    card('Loans & EMIs',
+      a.emi > 0
+        ? [
+          h('div', { class: 'row-between' }, h('span', null, 'EMIs vs income'), h('span', { class: `status ${a.emiRatio <= 0.3 ? 'ok' : a.emiRatio <= 0.4 ? 'near' : 'over'}` },
+            `${a.emiRatio <= 0.3 ? '✓' : a.emiRatio <= 0.4 ? '!' : '▲'} ${pct(a.emiRatio)} of income`)),
+          h('p', { class: 'muted small' }, a.capacityEmi > 500
+            ? `Room for about ${money(a.capacityEmi)} more EMI a month while staying under 40% (≈ ${money(a.capacityLoan5y)} loan over 5 years at 9%).`
+            : 'No room for another EMI under the 40% limit — avoid new loans for now.'),
+          a.loans.map((l) => h('div', { class: 'loan-advice' },
+            h('div', { class: 'row-between' }, h('strong', null, `${l.name} · ${l.rate}%`), h('span', { class: 'num muted' }, `${money(l.outstanding)} left · ${monthsText(l.monthsLeft)}`)),
+            h('div', { class: 'small' }, l.verdict === 'prepay'
+              ? '▲ High interest: prepaying this gives a guaranteed return above most safe investments.'
+              : l.verdict === 'invest'
+                ? '• Low interest: investing spare money (e.g. equity SIP) usually earns more than prepaying, and home loans give tax benefits.'
+                : '! Middle ground: split spare money between prepaying and investing.'),
+            h('div', { class: 'muted small' }, `One extra EMI a year → saves ${money(l.extraEmi.saves)}, ends ${monthsText(l.extraEmi.monthsCut)} early. `,
+              `One-time ${money(l.lump.amount)} prepayment → saves ${money(l.lump.saves)}, ends ${monthsText(l.lump.monthsCut)} early.`))),
+        ]
+        : h('p', { class: 'muted' }, 'No active loans. 🎉 If you plan one, keep total EMIs under 30–40% of income.')),
+
+    // ---- Savings & goals
+    card('Savings & goals',
+      h('div', { class: 'budget' },
+        h('div', { class: 'row-between' }, h('span', null, 'Emergency fund'), h('span', { class: 'muted small' }, `${a.efMonths.toFixed(1)} of 6 months`)),
+        progress((a.efSaved / (a.efTarget || 1)) * 100, a.efMonths >= 6 ? 'ok' : a.efMonths >= 3 ? 'near' : 'over', 'Emergency fund'),
+        h('div', { class: 'muted small' }, a.hasEfGoal ? `${money(a.efSaved)} of ${money(a.efTarget)}` : `Target ${money(a.efTarget)} — create a goal named "Emergency fund" to track it.`)),
+      a.goals.filter((g) => !g.isEmergency).map((g) => h('div', { class: 'budget' },
+        h('div', { class: 'row-between' }, h('span', null, g.name),
+          h('span', { class: `small status ${g.done ? 'ok' : g.onTrack ? 'ok' : g.hasDate ? 'near' : 'info'}` },
+            g.done ? '✓ Reached' : g.onTrack ? '✓ On track' : g.hasDate ? '! Behind' : '• No target date')),
+        progress((g.saved / g.target) * 100, g.done || g.onTrack ? 'ok' : 'near', g.name),
+        h('div', { class: 'muted small' }, g.done ? `${money(g.saved)} saved` : [
+          `${money(g.saved)} of ${money(g.target)}`,
+          g.need ? ` · needs ${money(Math.round(g.need / 100) * 100)}/month` : '',
+          g.pace ? ` · saving ${money(g.pace)}/month` : '',
+          g.eta ? ` · at this pace done in ${monthsText(g.eta)}` : '',
+        ].join('')))),
+      h('div', { class: 'row-between small' }, h('span', null, 'Savings rate (3-month avg.)'),
+        h('span', { class: `status ${a.savingsRate >= 0.2 ? 'ok' : a.savingsRate >= 0.1 ? 'near' : 'over'}` }, pct(a.savingsRate)))),
+
+    // ---- Spending leaks
+    card('Spending leaks', (() => {
+      const items = [
+        ...a.overBudget.map((b) => [b.over ? 'over' : 'near', `${b.category}: ${b.over ? `over budget — ${money(b.spent)} of ${money(b.limit)}` : `heading for ${money(b.projected)} vs ${money(b.limit)} budget`}`]),
+        ...a.pace.filter((p) => !a.overBudget.some((b) => b.category === p.category)).map((p) => ['near', `${p.category}: ${money(p.soFar)} so far, on pace for ${money(p.projected)} (usually ${money(p.usual)})`]),
+        ...a.rising.map((r) => ['near', r.before > 0
+          ? `${r.category} rose to ${money(r.now)} in ${monthLabel(r.month, false)} (+${pct(r.pct)} vs before)`
+          : `${r.category}: ${money(r.now)} in ${monthLabel(r.month, false)}, new compared with earlier months`]),
+        ...a.bigOnes.map((t) => ['info', `Big spend: ${money(t.amount)} on ${t.category}${t.note ? ` (${t.note})` : ''} · ${dateLabel(t.date)}`]),
+      ];
+      return [
+        items.length
+          ? h('ul', { class: 'leaks' }, items.map(([cls, text]) => h('li', null, h('span', { class: `lvl ${cls}`, 'aria-hidden': 'true' }, cls === 'over' ? '▲' : cls === 'near' ? '!' : '•'), h('span', null, text))))
+          : h('p', { class: 'status ok' }, '✓ No leaks spotted — spending is in line with your usual months.'),
+        a.subscriptions.length ? h('div', { class: 'subs' },
+          h('div', { class: 'row-between small' }, h('strong', null, 'Recurring bills & subscriptions'), h('span', { class: 'num' }, `${money(a.subsMonthly)}/month · ${money(a.subsMonthly * 12)}/year`)),
+          h('div', { class: 'muted small' }, a.subscriptions.map((s) => `${s.name} ${money(s.amount)}${s.freq === 1 ? '/mo' : s.freq === 12 ? '/yr' : ` every ${s.freq} mo`}`).join(' · ')),
+          h('div', { class: 'muted small' }, 'Cancel the ones you no longer use.')) : null,
+      ];
+    })()),
+
+    h('p', { class: 'muted small center' }, 'General guidance from your own numbers, worked out on this device. Not professional financial advice.'),
+  ];
+}
+
+function applySuggestedBudgets(cuts) {
+  commit((d) => { for (const c of cuts) if (d.categories.expense.includes(c.category)) d.budgets[c.category] = Math.max(1, c.suggested); });
+  toast(`Budgets set for ${cuts.map((c) => c.category).join(', ')}.`);
+}
+
+function needsForm() {
+  const cats = D().categories.expense.filter((c) => c !== 'EMI');
+  const current = new Set(D().settings.needs);
+  openForm({
+    title: 'Needs vs wants',
+    intro: 'Tick the categories that are essential (needs). The rest count as wants. EMIs are always counted separately.',
+    values: Object.fromEntries(cats.map((c) => [c, current.has(c)])),
+    fields: cats.map((c) => ({ name: c, label: c, type: 'checkbox' })),
+    onSubmit: (v) => commit((d) => { d.settings.needs = cats.filter((c) => v[c]); }),
+  });
 }
 
 function reportsView() {
