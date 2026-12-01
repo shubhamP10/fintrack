@@ -54,14 +54,17 @@ export function analyze(d, today = F.todayISO(), needsList = DEFAULT_NEEDS) {
   const cur = today.slice(0, 7);
   const dayOfMonth = Number(today.slice(8, 10));
 
-  // ---- Basis: up to 3 most recent complete months that have entries (else the current month)
-  const withData = new Set(d.transactions.map((t) => t.date.slice(0, 7)));
+  // ---- Basis: up to 3 most recent complete months that have INCOME (else the current month).
+  // Months with only auto-added EMIs/SIPs (before income was being logged) are skipped, otherwise
+  // they would average the income down to nothing.
+  const withIncome = new Set(d.transactions.filter((t) => t.type === 'income').map((t) => t.date.slice(0, 7)));
   const hist = [];
   for (let i = 1; i <= 12 && hist.length < 3; i++) {
     const m = F.addMonths(cur, -i);
-    if (withData.has(m)) hist.push(m);
+    if (withIncome.has(m)) hist.push(m);
   }
-  const basis = hist.length ? hist : withData.has(cur) ? [cur] : [];
+  const basis = hist.length ? hist : withIncome.has(cur) ? [cur] : [];
+  if (!basis.length) return { empty: true, reason: d.transactions.length ? 'no-income' : 'no-data' };
   const per = basis.map((m) => totalsFor(d.transactions, m));
   const n = basis.length || 1;
   const income = per.reduce((s, p) => s + p.income, 0) / n;
